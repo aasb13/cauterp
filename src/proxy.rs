@@ -1,0 +1,2019 @@
+//! HTTP reverse-proxy service: Host/SNI enforcement + forwarding to the backend.
+//!
+//! This service runs *after* TLS termination. By the time it sees a request, the
+//! TLS handshake has succeeded — which (given our fail-closed cert resolver in
+//! [`crate::tls`]) means the SNI matched a configured domain. Two checks still
+//! happen here, at the HTTP layer:
+//!
+//!   1. The request's target authority (`Host:` header on HTTP/1.x origin-form,
+//!      the URI authority on HTTP/1.x absolute-form and HTTP/2's `:authority`
+//!      pseudo-header) must equal the SNI hostname used for the handshake. If the
+//!      request carries authority in two places at once (e.g. an absolute-form
+//!      target *and* a `Host:` header, or an h2 `:authority` *and* a
+//!      `Host:` header) and they disagree, the request is rejected as malformed
+//!      (a possible request-smuggling signal) rather than guessing which to trust.
+//!      The comparison is case-insensitive and trailing-dot-insensitive (hostnames
+//!      are case-insensitive per RFC 1035; the trailing dot is an FQDN marker).
+//!   2. That domain must have a configured backend.
+//!
+//! If either fails, the connection is answered with HTTP `444` +
+//! `Connection: close` and an empty body, mirroring nginx's `return 444`
+//! behaviour (close, no error page, nothing identifying). See the README for
+//! the precise semantics and current limitations of this 444 approximation.
+//!
+//! On a match, the request URI is rewritten to point at the per-domain backend
+//! and forwarded via rama's `EasyHttpWebClient`. The original `Host` header
+//! is preserved so the backend sees the public domain name, not the loopback
+//! backend address. The request is also normalized down to HTTP/1.1 before
+//! forwarding: we may negotiate HTTP/2 with the client (ALPN advertises `h2`
+//! first), but backends are plain HTTP/1.1 and cannot speak h2c, so an
+//! un-normalized `Version::HTTP_2` request would be rejected by the backend
+//! as a frame-size error.
+
+use std::collections::HashMap;
+use std::convert::Infallible;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
+
+use arc_swap::ArcSwap;
+use pin_project_lite::pin_project;
+use rama::bytes::{Buf, Bytes};
+use rama::error::BoxError;
+use rama::error::extra::OpaqueError;
+use rama::extensions::ExtensionsRef;
+use rama::http::body::{Frame, SizeHint};
+use rama::http::client::EasyHttpWebClient;
+use rama::http::fingerprint::AkamaiH2;
+use rama::http::io::upgrade::{self, Upgraded};
+use rama::http::layer::timeout::TimeoutBody;
+use rama::http::layer::upgrade::{UpgradeLayer, UpgradeResponse};
+use rama::http::layer::version_adapter::adapt_request_version;
+use rama::http::ws::handshake::matcher::WebSocketMatcher;
+use rama::http::{
+    Body, HeaderName, HeaderValue, Method, Request, Response, StatusCode, StreamingBody, Version,
+    header,
+};
+use rama::net::forwarded::Forwarded;
+use rama::net::stream::SocketInfo;
+use rama::rt::Executor;
+use rama::service::BoxService;
+use rama::tls::SecureTransport;
+use rama::tls::client::TlsClientConfig;
+use rama::{Layer, Service};
+
+use serde::Deserialize;
+
+/// Resolve the client IP for a proxied request: prefer the PROXY-protocol
+/// address (a `Forwarded` extension inserted by rama's HaProxy layer, when
+/// enabled) so `X-Real-IP` / `X-Forwarded-For` / the access + h2-fingerprint
+/// logs carry the *real* client IP even behind a TCP load balancer; fall back
+/// to the TCP peer (`SocketInfo`) when no PROXY header was present
+/// (proxy-protocol off, or peek mode with no header). Returns just the IP
+/// (no port) — that's all `X-Forwarded-For`/`X-Real-IP` and the access log need.
+fn client_ip(req: &Request) -> Option<std::net::IpAddr> {
+    req.extensions()
+        .get_ref::<Forwarded>()
+        .and_then(Forwarded::client_ip)
+        .or_else(|| {
+            req.extensions()
+                .get_ref::<SocketInfo>()
+                .map(|s| s.peer_addr().ip_addr)
+        })
+}
+
+// -----------------------------------------------------------------------
+// Config / routing types
+// -----------------------------------------------------------------------
+
+/// One `[[domains.locations]]` entry — an nginx-style `location` block: a URL
+/// path prefix and what to do with requests that match it. Exactly one of
+/// `proxy_pass` / `return` selects the action:
+///
+///   - `proxy_pass = "http://127.0.0.1:8080"` (or `https://host:port`)
+///     forwards the request to that backend. The URL **scheme** differentiates
+///     plain HTTP from TLS, and the **port is part of the URL** — no separate
+///     sub-table needed. The path and query are forwarded unchanged, and the
+///     original `Host` header (the public domain) is preserved.
+///   - `return = 404` answers the request directly with that HTTP status and
+///     an empty body — nginx's `return 404;`.
+///   - `return = { status = 301, location = "https://elsewhere/" }` answers
+///     with a redirect — nginx's `return 301 https://elsewhere/;`.
+///
+/// `path` defaults to `/` (matches everything) when omitted. Matching is a
+/// segment-boundary prefix match (longest wins): `/api` matches `/api` and
+/// `/api/...` but not `/api-v2`. The path is normalized at config-load time
+/// (leading `/`, no trailing `/` except the root `/`) and the location is
+/// resolved into a [`ResolvedLocation`] there (the `proxy_pass` URL is parsed
+/// once into an [`Action::Proxy`]).
+#[derive(Debug, Clone, Deserialize)]
+pub struct Location {
+    /// URL path prefix this location matches. Defaults to `/` (match every
+    /// path) when omitted. Normalized at config-load time.
+    #[serde(default = "default_path_root")]
+    pub path: String,
+    /// Backend to forward matching requests to, as a full URL:
+    /// `http://host:port` (plain HTTP) or `https://host:port` (TLS). The
+    /// scheme selects the upstream protocol; the port is part of the URL.
+    /// Mutually exclusive with [`Location::return_`].
+    #[serde(default)]
+    pub proxy_pass: Option<String>,
+    /// Answer the request directly (no backend) — nginx's `return`. Either a
+    /// bare status code (`return = 404`) or a redirect table
+    /// (`return = { status = 301, location = "https://..." }`). Mutually
+    /// exclusive with [`Location::proxy_pass`]. Renamed from the TOML key
+    /// `return` (a Rust keyword) via serde.
+    #[serde(default, rename = "return")]
+    pub return_: Option<Return>,
+}
+
+/// nginx `return` directive: a bare status code, or a redirect (status +
+/// `Location`).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum Return {
+    /// `return = 404` — respond with this status and an empty body.
+    Status(u16),
+    /// `return = { status = 301, location = "https://..." }` — respond with
+    /// this status and a `Location` header (a redirect).
+    Redirect {
+        status: u16,
+        location: String,
+    },
+}
+
+/// Serde default for [`Location::path`] = `/`.
+fn default_path_root() -> String {
+    "/".to_string()
+}
+/// A location after config-load resolution: the path is normalized and the
+/// action (`proxy_pass` URL → scheme + authority, or `return`) is parsed once.
+/// Stored sorted by path length (longest first) so the first match is the
+/// longest match.
+#[derive(Debug, Clone)]
+pub struct ResolvedLocation {
+    /// Normalized path prefix (leading `/`, no trailing `/` except root `/`).
+    pub path: String,
+    /// What to do with a matching request.
+    pub action: Action,
+}
+
+/// The resolved action for a matched location.
+#[derive(Debug, Clone)]
+pub enum Action {
+    /// Forward to a backend. `https` selects TLS vs plain HTTP (taken from the
+    /// `proxy_pass` URL scheme); `authority` is the `host:port` from that URL
+    /// (the connection target and the access-log `backend` field).
+    Proxy {
+        https: bool,
+        authority: String,
+    },
+    /// Answer directly: a status and an optional `Location` header (redirect).
+    /// Not proxied, so no access-log `backend`.
+    Return {
+        status: u16,
+        location: Option<String>,
+    },
+}
+
+/// Resolve a raw [`Location`] (parsed from TOML) into a [`ResolvedLocation`],
+/// given its already-normalized path. Validates:
+///   - exactly one of `proxy_pass` / `return` is set;
+///   - `proxy_pass` is a `http://` or `https://` URL with a non-empty host
+///     (the `host:port` authority — the port is part of the URL, the scheme
+///     selects plain HTTP vs TLS);
+///   - `return` statuses are valid HTTP status codes (100–599).
+pub fn resolve_location(
+    loc: &Location,
+    normalized_path: &str,
+) -> Result<ResolvedLocation, BoxError> {
+    let action = match (&loc.proxy_pass, &loc.return_) {
+        (Some(url), None) => {
+            // Parse `scheme://authority` — the constrained `proxy_pass` form.
+            // The scheme selects TLS (https) vs plain HTTP (http); the
+            // authority (host[:port]) is the connection target. A trailing `/`
+            // (or anything after the authority) is rejected so `proxy_pass`
+            // stays a backend address, not a URL with a path prefix — the
+            // request's own path is always forwarded unchanged.
+            let (https, authority) = if let Some(rest) = url.strip_prefix("https://") {
+                (true, rest)
+            } else if let Some(rest) = url.strip_prefix("http://") {
+                (false, rest)
+            } else {
+                return Err(format!(
+                    "location proxy_pass {url:?}: missing scheme (use http:// or https://)"
+                )
+                .into());
+            };
+            let authority = authority.trim_end_matches('/');
+            if authority.is_empty() {
+                return Err(format!("location proxy_pass {url:?}: missing host (use http://host:port)").into());
+            }
+            if authority.contains('/') {
+                return Err(format!(
+                    "location proxy_pass {url:?}: a path is not allowed in proxy_pass \
+                     (the request path is forwarded unchanged); use `http://host:port` only"
+                )
+                .into());
+            }
+            Action::Proxy { https, authority: authority.to_string() }
+        }
+        (None, Some(ret)) => match ret {
+            Return::Status(s) => {
+                validate_status(*s)?;
+                Action::Return {
+                    status: *s,
+                    location: None,
+                }
+            }
+            Return::Redirect { status, location } => {
+                validate_status(*status)?;
+                if location.trim().is_empty() {
+                    return Err("location return: a redirect requires a non-empty `location`".into());
+                }
+                Action::Return {
+                    status: *status,
+                    location: Some(location.clone()),
+                }
+            }
+        },
+        (Some(_), Some(_)) => {
+            return Err("location: set either `proxy_pass` or `return`, not both".into());
+        }
+        (None, None) => {
+            return Err("location: must set either `proxy_pass` or `return`".into());
+        }
+    };
+    Ok(ResolvedLocation {
+        path: normalized_path.to_string(),
+        action,
+    })
+}
+
+fn validate_status(s: u16) -> Result<(), BoxError> {
+    if (100..600).contains(&s) {
+        Ok(())
+    } else {
+        Err(format!("location return: status {s} is not a valid HTTP status (100–599)").into())
+    }
+}
+
+/// Per-domain routing configuration, built from a [`crate::DomainConfig`] at
+/// config-load time. `locations` is sorted by `path` length (longest first) so
+/// the first prefix a path matches is automatically the longest match.
+#[derive(Debug, Clone)]
+pub struct RouteConfig {
+    /// Path-prefix locations, longest first.
+    pub locations: Vec<ResolvedLocation>,
+    /// Opt-in (per domain): set `X-Forwarded-Host` to the public domain.
+    /// Default false (header is stripped and not re-added).
+    pub forward_host: bool,
+    /// Opt-in (per domain): set `X-Forwarded-Port` to 443 (the public TLS port).
+    /// Default false (header is stripped and not re-added).
+    pub forward_port: bool,
+}
+
+impl RouteConfig {
+    /// Return the longest-matching location for `path`, or `None` when no
+    /// location's prefix matches (the proxy answers 404, matching nginx).
+    /// `locations` must be sorted longest-path first (done at load time).
+    pub fn select_location(&self, path: &str) -> Option<&ResolvedLocation> {
+        for loc in &self.locations {
+            if prefix_matches(&loc.path, path) {
+                return Some(loc);
+            }
+        }
+        None
+    }
+}
+
+/// Segment-boundary prefix match: `prefix` matches `path` iff `path == prefix`,
+/// or `path` starts with `prefix` followed immediately by a `/`. The root prefix
+/// `/` matches every path. The prefix is assumed normalized (no trailing `/`
+/// except the root `/`).
+fn prefix_matches(prefix: &str, path: &str) -> bool {
+    if prefix == "/" {
+        return true;
+    }
+    path == prefix || path.starts_with(prefix) && path.as_bytes().get(prefix.len()) == Some(&b'/')
+}
+
+/// Maps a configured domain to its [`RouteConfig`]. Stored behind [`ArcSwap`]
+/// so the SIGHUP hot-reload handler can swap the entire routing table
+/// atomically — every new request immediately sees the updated backends,
+/// while in-flight requests keep their old snapshot until they complete.
+pub type BackendMap = ArcSwap<HashMap<String, RouteConfig>>;
+
+/// The optional `[default]` catch-all routing config, behind [`ArcSwap`] for
+/// the same zero-downtime hot-reload reason as [`BackendMap`]. `None` = no
+/// `[default]` section configured (unmatched hosts fail closed with 444).
+pub type DefaultRouteMap = Arc<ArcSwap<Option<RouteConfig>>>;
+
+/// The optional `[service]` reserved-domain config, behind [`ArcSwap`] for the
+/// same zero-downtime hot-reload reason. `None` = no reserved routes (everything
+/// is proxied / fail-closed).
+pub type ServiceMap = Arc<ArcSwap<Option<crate::ServiceConfig>>>;
+
+/// Metadata for a proxied request, returned by `serve_inner` so the access log
+/// can record the resolved domain and the backend that was actually used.
+/// Rejected requests (444) produce no `AccessInfo` and therefore no access-log
+/// entry (they are logged at WARN inside `serve_inner` instead).
+struct AccessInfo {
+    domain: String,
+    backend: String,
+}
+
+// ---------------------------------------------------------------------------
+// Streaming-aware access logging
+// ---------------------------------------------------------------------------
+//
+// A reverse proxy must forward response bodies incrementally (chunked
+// transfer, Server-Sent Events, large downloads) instead of buffering them
+// in memory, and its access log must reflect what actually crossed the wire.
+// The proxy already streams: it hands the backend's `Body` straight to rama's
+// `HttpServer` without collecting it, so chunks are flushed to the client as
+// they arrive. The gap was the *access log*: it read the `Content-Length`
+// header to fill the `bytes` field and measured `duration_ms` at header time.
+// For a chunked/streaming response there is no `Content-Length` (it uses
+// `Transfer-Encoding: chunked`), so `bytes` was always logged as `0`, and
+// `duration_ms` was time-to-first-byte rather than the total request time.
+//
+// `CountingBody` closes that gap: it wraps the response body, counts the
+// DATA-frame bytes as they are pulled by the HTTP server (i.e. actually sent
+// to the client), and emits the access line once the body is fully
+// transferred (or dropped early on a client disconnect). `bytes` is now the
+// real byte count and `duration_ms` is the total request time — matching
+// nginx's `$bytes_sent` / `$request_time` semantics, including for streams.
+
+/// Per-request metadata captured up front and moved into the [`CountingBody`]
+/// completion callback so the access line is emitted *after* the response body
+/// has finished streaming (with the real byte count and total duration)
+/// instead of at header time.
+struct AccessLogContext {
+    start: Instant,
+    peer_ip: Option<std::net::IpAddr>,
+    method: Method,
+    path: String,
+    domain: String,
+    backend: String,
+    status: u16,
+    referer: String,
+    user_agent: String,
+}
+
+pin_project! {
+    /// Response body wrapper that counts the DATA-frame bytes streamed to the
+    /// client and fires a one-shot callback (`FnOnce(u64)`) when the body is
+    /// fully transferred — or, if that never happens, when it is dropped early
+    /// (a client disconnecting mid-stream). The callback receives the total
+    /// number of body bytes that reached the consumer.
+    ///
+    /// The callback fires exactly once: `poll_frame` disarms the inner
+    /// [`CompletionGuard`] when it returns `Ready(None)` (normal end) or
+    /// `Ready(Some(Err(_)))` (transfer error); the guard's `Drop` covers the
+    /// remaining case where the body is dropped before end-of-stream (client
+    /// disconnect) or never polled at all (an empty body whose
+    /// `is_end_stream()` is already true).
+    pub struct CountingBody<F: FnOnce(u64)> {
+        #[pin]
+        inner: Body,
+        guard: CompletionGuard<F>,
+    }
+}
+
+/// Owns the running byte counter and the one-shot completion callback, and
+/// fires the callback from `Drop` if it was not already fired from
+/// [`CountingBody`]'s `poll_frame`. Split out as its own type (matching rama's
+/// `OnDropBody` / `DropGuard` pattern) so the [`CountingBody`] pin-projected
+/// struct needs no manual `Drop` — which `pin_project_lite` forbids for structs
+/// with `#[pin]` fields.
+struct CompletionGuard<F: FnOnce(u64)> {
+    /// DATA-frame bytes yielded so far. Trailer frames carry no body bytes.
+    bytes: u64,
+    /// `None` once the callback has fired (fire-once / idempotent).
+    on_complete: Option<F>,
+}
+
+impl<F: FnOnce(u64)> CompletionGuard<F> {
+    fn fire(&mut self) {
+        if let Some(f) = self.on_complete.take() {
+            f(self.bytes);
+        }
+    }
+}
+
+impl<F: FnOnce(u64)> Drop for CompletionGuard<F> {
+    fn drop(&mut self) {
+        self.fire();
+    }
+}
+
+impl<F> CountingBody<F>
+where
+    F: FnOnce(u64) + Send + Sync + 'static,
+{
+    /// Wrap `inner`, invoking `on_complete(total_bytes)` exactly once when the
+    /// body is fully consumed or dropped. `total_bytes` is the count of
+    /// DATA-frame bytes yielded to the consumer (i.e. sent to the client).
+    pub fn new(inner: Body, on_complete: F) -> Self {
+        Self {
+            inner,
+            guard: CompletionGuard {
+                bytes: 0,
+                on_complete: Some(on_complete),
+            },
+        }
+    }
+}
+
+impl<F> StreamingBody for CountingBody<F>
+where
+    F: FnOnce(u64),
+{
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let this = self.project();
+        let result = this.inner.poll_frame(cx);
+        match &result {
+            Poll::Ready(Some(Ok(frame))) => {
+                // Tally DATA-frame bytes as they pass through. Trailer frames
+                // carry no body bytes and are not counted.
+                if let Some(data) = frame.data_ref() {
+                    this.guard.bytes += data.remaining() as u64;
+                }
+            }
+            Poll::Ready(None) | Poll::Ready(Some(Err(_))) => {
+                // End of stream (clean or errored): fire the completion callback
+                // now with the bytes counted so far, and disarm the guard so the
+                // later `Drop` is a no-op.
+                this.guard.fire();
+            }
+            _ => {}
+        }
+        result
+    }
+
+    #[inline(always)]
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    #[inline(always)]
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+/// A shared, pooled HTTP client used to forward decrypted requests to the
+/// plain-HTTP backends.
+///
+/// Built once at startup (see [`build_backend_client`]) with rama's default
+/// connection pool, then stored in [`ProxyService`] and cloned per connection.
+/// `BoxService` is `Arc`-backed, so every clone shares the *same* underlying
+/// connection pool — backend TCP connections are reused across requests via
+/// keepalive instead of a fresh connection per request (which is what a
+/// per-request `EasyHttpWebClient::default()` would do). This is the single
+/// most important throughput property of a reverse proxy under load.
+pub type BackendClient = BoxService<Request<Body>, Response, OpaqueError>;
+
+/// Build the one shared backend HTTP client for the whole process.
+///
+/// The connector chain mirrors `EasyHttpWebClient::default()`: transport,
+/// DNS, and TLS/proxy stages. The TLS stages are harmless for our plain-HTTP
+/// backends (they only engage for `https://` targets, which we never produce).
+/// The addition over `default()` is the default connection pool, enabled via
+/// `try_with_default_connection_pool` — which `default()` does **not** do —
+/// so backend TCP connections are reused across requests via keepalive. The
+/// returned client is `Clone` (cheaply, `Arc`-shared) and is intended to be
+/// reused for the lifetime of the listener.
+///
+/// Errors only if the pool config is rejected (the default config never is
+/// in practice), surfaced to the caller so startup can fail loudly and
+/// cleanly rather than panicking inside a spawned task.
+pub fn build_backend_client(exec: Executor) -> Result<BackendClient, BoxError> {
+    let tls_config = TlsClientConfig::default_http();
+    let client: BackendClient = EasyHttpWebClient::connector_builder()
+        .with_default_transport_connector()
+        .with_default_dns_connector()
+        .with_tls_proxy_support_using_rustls()
+        .with_proxy_support()
+        .with_tls_support_using_rustls(tls_config)
+        .with_default_http_connector(exec)
+        .try_with_default_connection_pool()?
+        .build_client()
+        .boxed();
+    Ok(client)
+}
+
+// ---------------------------------------------------------------------------
+// WebSocket (RFC 6455) tunneling
+// ---------------------------------------------------------------------------
+//
+// A reverse proxy must transparently tunnel WebSocket connections to the
+// backend, not terminate them. We do this with rama's `UpgradeLayer` + a
+// `WebSocketMatcher`: when a request is a WebSocket handshake (h1 `Upgrade:
+// websocket` / `Connection: upgrade`, or h2 extended-CONNECT with
+// `:protocol: websocket`) the layer routes it to our responder+handler instead
+// of the normal HTTP proxy path.
+//
+// The flow is:
+//
+//   1. **Responder** (`WsProxyResponder`) forwards the handshake request to
+//      the backend with the shared pooled client, exactly like a normal
+//      proxied request (same Host/SNI enforcement, same X-Forwarded-*, same
+//      request-body idle timeout). The backend either accepts the upgrade
+//      (`101 Switching Protocols` over h1, `200 OK` over h2 extended-CONNECT)
+//      or refuses it. We return the backend's response verbatim as the
+//      `UpgradeResponse` (so the client gets the backend's
+//      `Sec-WebSocket-Accept` etc.), carrying the original request so the
+//      `UpgradeLayer` can `handle_upgrade` it to obtain the client-side
+//      upgraded stream. The backend response (which carries its own
+//      `OnUpgrade` extension) is handed to the handler over a oneshot channel
+//      — the responder runs first (it produces the response sent to the
+//      client), the handler runs later (once the HTTP layer has completed the
+//      client-side upgrade).
+//
+//   2. **Handler** (`WsTunnel`) awaits `handle_upgrade` on *both* sides — the
+//      client `Upgraded` (passed in by the layer) and the backend `Upgraded`
+//      (from the backend response) — then bridges them with
+//      `tokio::io::copy_bidirectional`. This is a **raw byte tunnel**: we do
+//      NOT parse WebSocket frames, so every subprotocol, extension
+//      (permessage-deflate), and the entire frame format pass through
+//      untouched. The tunnel is symmetric and ends when either side closes
+//      or errors.
+//
+// Because the handshake reuses `serve_inner`, a WebSocket connection is subject
+// to the same Host/SNI enforcement and X-Forwarded-* spoofing protection as a
+// normal request. The tunnel itself is below the HTTP layer and is NOT subject
+// to `body_idle_timeout` (a long-lived idle WebSocket is expected and must not
+// be killed; that's the backend's responsibility).
+
+/// Build a service that transparently tunnels WebSocket handshakes to the
+/// backend, layered over `inner` (the normal HTTP reverse-proxy service, which
+/// is the fallthrough for non-WebSocket requests). Non-WebSocket requests are
+/// served by `inner` unchanged.
+///
+/// `proxy` is the raw [`ProxyService`] used by the WebSocket responder/handler
+/// to forward the handshake to the backend (it calls `serve_inner` directly,
+/// bypassing any body-limit layer that may wrap `inner` — a WebSocket handshake
+/// has no body, so the body limit is irrelevant for it). `exec` is required so
+/// the upgrade handler runs on the graceful executor (in-flight tunnels
+/// complete during shutdown).
+///
+/// Returns the [`UpgradeService`] (the layer *applied* to `inner`), ready to
+/// hand to `HttpServer::auto`.
+pub fn websocket_upgrade_service<S>(
+    exec: Executor,
+    proxy: ProxyService,
+    inner: S,
+) -> rama::http::layer::upgrade::UpgradeService<S, Response>
+where
+    S: Service<Request, Output = Response, Error = Infallible> + Clone + Send + Sync + 'static,
+{
+    websocket_upgrade_layer(exec, proxy).into_layer(inner)
+}
+
+/// Build the `UpgradeLayer` that transparently tunnels WebSocket handshakes to
+/// the backend. Non-WebSocket requests fall through to whatever service the
+/// layer is later applied to (via [`Layer::into_layer`]).
+///
+/// `proxy` is the raw [`ProxyService`] used by the WebSocket responder/handler
+/// to forward the handshake to the backend (it calls `serve_inner` directly,
+/// bypassing any body-limit layer — a WS handshake has no body). `exec` is
+/// required so the upgrade handler runs on the graceful executor (in-flight
+/// tunnels complete during shutdown).
+pub fn websocket_upgrade_layer(exec: Executor, proxy: ProxyService) -> UpgradeLayer<Response> {
+    UpgradeLayer::new_dropping_errors(
+        exec,
+        // Match WebSocket handshakes (h1 Upgrade + h2 extended-CONNECT). Any
+        // other request falls through to the inner proxy service.
+        WebSocketMatcher::new(),
+        // Responder: forward the handshake to the backend, return its 101/200.
+        WsProxyResponder {
+            proxy: proxy.clone(),
+        },
+        // Handler: bridge the two upgraded streams byte-for-byte.
+        WsTunnel { _proxy: proxy },
+    )
+}
+
+/// Responder for the `UpgradeLayer`: forwards a WebSocket handshake request
+/// to the backend and returns the backend's switching-protocols response.
+///
+/// Reuses [`ProxyService`] (cloned — it's all `Arc` handles, cheap) so the
+/// handshake gets the same Host/SNI enforcement, X-Forwarded-* spoofing
+/// protection, and request-body idle timeout as a normal request. The backend
+/// response (carrying its own `OnUpgrade` extension for the backend-side
+/// upgrade) is returned as the `UpgradeResponse`; we clone the backend
+/// `OnUpgrade` into [`UpgradeResponse::extensions`] so the [`WsTunnel`]
+/// handler — which only receives the client-side `Upgraded` — can find it
+/// there and `await` it to obtain the backend-side `Upgraded`.
+#[derive(Clone)]
+struct WsProxyResponder {
+    proxy: ProxyService,
+}
+
+impl Service<Request> for WsProxyResponder {
+    type Output = UpgradeResponse<Request, Response>;
+    type Error = Response;
+
+    async fn serve(&self, req: Request) -> Result<Self::Output, Self::Error> {
+        // Keep a handle to the original request: `serve_inner` consumes it, but
+        // the `UpgradeLayer` needs the request back (it `handle_upgrade`s it to
+        // get the client-side `Upgraded`). We clone the client `OnUpgrade`
+        // (it's `Arc`-backed, so the clone shares the same underlying future)
+        // before forwarding, then rebuild a minimal request carrying it to
+        // return. The handshake body is empty (RFC 6455), so an empty body is
+        // correct.
+        let client_on_upgrade = req.extensions().get_ref::<upgrade::OnUpgrade>().cloned();
+
+        // Reuse the shared backend client + request rewriting. `serve_inner`
+        // does the Host/SNI check, route selection, X-Forwarded-* headers, and
+        // the request-body idle timeout — everything a normal proxied request
+        // gets. We call it directly (bypassing the access-log body wrapping,
+        // which is meaningless for an upgrade: there is no HTTP body to count).
+        let (resp, _access) = self.proxy.serve_inner(req).await;
+
+        // Validate the backend agreed to upgrade. h1: 101 Switching Protocols.
+        // h2 extended-CONNECT: 200 OK (RFC 8441 §4.3). Anything else means the
+        // backend refused (or isn't a WebSocket server): pass the response
+        // through to the client as-is via `Err` (the `UpgradeService`'s
+        // `Err(e) => Ok(e)` arm returns it to the client without invoking the
+        // handler, so no tunnel is set up).
+        let status = resp.status();
+        let is_upgrade = status.as_u16() == 101
+            || (resp.version() == Version::HTTP_2 && status == StatusCode::OK);
+        if !is_upgrade {
+            tracing::warn!(
+                status = status.as_u16(),
+                version = ?resp.version(),
+                "backend refused websocket upgrade; passing response through",
+            );
+            return Err(resp);
+        }
+
+        // Clone the backend's `OnUpgrade` (it's `Arc`-backed, so cloning is
+        // cheap and shares the same underlying upgrade future) so the handler
+        // can obtain the backend-side upgraded stream. This goes into the
+        // `UpgradeResponse.extensions`, which the `UpgradeLayer` merges into
+        // the `Upgraded` passed to the handler.
+        let backend_on_upgrade = resp.extensions().get_ref::<upgrade::OnUpgrade>().cloned();
+
+        // Rebuild the request to return: the `UpgradeLayer` calls
+        // `handle_upgrade(request)` to get the client-side `Upgraded`, which
+        // needs the client `OnUpgrade` in the request extensions. We carry
+        // it back here. `Extensions::insert` is interior-mutable (`&self`), so
+        // we can insert through the shared `extensions()` accessor.
+        let request = Request::new(Body::empty());
+        if let Some(on_upgrade) = client_on_upgrade {
+            request.extensions().insert(on_upgrade);
+        }
+
+        let extensions = rama::extensions::Extensions::new();
+        if let Some(on_upgrade) = backend_on_upgrade {
+            extensions.insert(on_upgrade);
+        }
+
+        Ok(UpgradeResponse {
+            response: resp,
+            request,
+            extensions,
+        })
+    }
+}
+
+/// Handler for the `UpgradeLayer`: bridges the client's upgraded stream to the
+/// backend's upgraded stream as a raw byte tunnel.
+///
+/// Receives the client-side `Upgraded` (the client's connection after the HTTP
+/// upgrade, from the `UpgradeLayer`). The responder stashed the backend's
+/// `OnUpgrade` in the `UpgradeResponse.extensions`, which the layer merged into
+/// this `Upgraded`'s extensions — so we extract it here, `await` it to get the
+/// backend-side `Upgraded`, and copy bytes both ways until either side closes.
+#[derive(Clone)]
+struct WsTunnel {
+    /// Kept for potential future use (e.g. logging); not needed for the raw
+    /// tunnel itself, which works purely on the two `Upgraded` streams.
+    #[allow(dead_code)]
+    _proxy: ProxyService,
+}
+
+impl Service<Upgraded> for WsTunnel {
+    type Output = ();
+    type Error = BoxError;
+
+    async fn serve(&self, mut client: Upgraded) -> Result<Self::Output, Self::Error> {
+        use rama::error::BoxErrorExt as _;
+
+        // The backend `OnUpgrade` was cloned into the `UpgradeResponse.extensions`
+        // by the responder; the `UpgradeLayer` merged those extensions into this
+        // `Upgraded`. Await it to obtain the backend-side upgraded stream.
+        let backend_on_upgrade = client
+            .extensions()
+            .get_ref::<upgrade::OnUpgrade>()
+            .cloned()
+            .ok_or_else(|| {
+                BoxError::from_static_str("websocket tunnel: missing backend OnUpgrade")
+            })?;
+        let mut backend = backend_on_upgrade
+            .await
+            .map_err(|e| BoxError::from(format!("backend upgrade failed: {e}")))?;
+
+        // Raw bidirectional byte tunnel. We do NOT parse WebSocket frames —
+        // this preserves every subprotocol, extension (permessage-deflate), and
+        // the entire frame format, untouched. The copy ends when either side
+        // half-closes or errors (a WebSocket Close frame, a TCP reset, etc.),
+        // at which point both streams are dropped and the connections close.
+        tracing::debug!("websocket tunnel established");
+        match tokio::io::copy_bidirectional(&mut client, &mut backend).await {
+            Ok((c2b, b2c)) => {
+                tracing::debug!(
+                    client_to_backend_bytes = c2b,
+                    backend_to_client_bytes = b2c,
+                    "websocket tunnel closed",
+                );
+            }
+            Err(e) => {
+                // An error here is expected on a normal close (the peer may
+                // reset the connection rather than half-close cleanly). Log at
+                // debug, not error — this is normal tunnel teardown.
+                tracing::debug!(error = %e, "websocket tunnel closed (io error)");
+            }
+        }
+        Ok(())
+    }
+}
+///
+/// Holds an `Arc` handle to the shared `ArcSwap` backend map and the shared,
+/// pooled backend HTTP client. Each request loads the *current* snapshot via
+/// `self.backends.load()`, so a SIGHUP config reload (which swaps the
+/// `ArcSwap`) is visible to the very next request — in-flight requests keep
+/// their old snapshot. The client is shared across all of those requests so
+/// backend connections are reused (keepalive) instead of reconnected per
+/// request.
+#[derive(Clone)]
+pub struct ProxyService {
+    backends: Arc<BackendMap>,
+    /// Optional `[default]` catch-all routing config. `None` (no `[default]`
+    /// section in config) = unmatched hosts fail closed with 444, as before.
+    /// `ArcSwap`-backed so a SIGHUP reload swaps it atomically with `backends`.
+    default_route: DefaultRouteMap,
+    /// Optional `[service]` config: a reserved domain (and/or the reserved
+    /// no-domain default route) that the proxy answers *itself* with built-in
+    /// content instead of forwarding to a backend. `None` = no reserved routes.
+    /// `ArcSwap`-backed so a SIGHUP reload swaps it atomically.
+    service: ServiceMap,
+    /// Shared, pooled HTTP client (see [`BackendClient`]). Cloned per
+    /// connection; clones share the connection pool.
+    client: BackendClient,
+    /// Per-request wall-clock deadline for a backend response (connect +
+    /// response headers). A backend that doesn't answer in time is aborted
+    /// with 504 Gateway Timeout so a hung backend can't pin a worker forever.
+    backend_timeout: Duration,
+    /// Idle timeout for request and response *bodies* (0 = disabled). If no
+    /// data frame arrives within this window while a body is being
+    /// transferred, the transfer is aborted. `TimeoutBody` resets on each
+    /// frame, so a steady stream is never interrupted — only a stalled one.
+    /// Protects against slowloris on the request side and a slow/stuck
+    /// backend on the response side. See [`Self::idle_timeout_body`].
+    body_idle_timeout: Duration,
+}
+
+impl ProxyService {
+    pub fn new(
+        backends: Arc<BackendMap>,
+        default_route: DefaultRouteMap,
+        service: ServiceMap,
+        client: BackendClient,
+        backend_timeout: Duration,
+        body_idle_timeout: Duration,
+    ) -> Self {
+        Self {
+            backends,
+            default_route,
+            service,
+            client,
+            backend_timeout,
+            body_idle_timeout,
+        }
+    }
+
+    /// Wrap a `Body` with an idle timeout that aborts the transfer if no
+    /// frame arrives within [`Self::body_idle_timeout`]. Returns the body
+    /// unchanged when the timeout is zero (disabled). `TimeoutBody` resets
+    /// its deadline on each frame, so a steady stream is never interrupted —
+    /// only a stalled one. Re-boxed into `Body` so the request/response body
+    /// type is unchanged for the surrounding HTTP stack (which requires
+    /// `Output = Response<Body>`).
+    fn idle_timeout_body(&self, body: Body) -> Body {
+        if self.body_idle_timeout > Duration::ZERO {
+            Body::new(TimeoutBody::new(self.body_idle_timeout, body))
+        } else {
+            body
+        }
+    }
+}
+
+impl Service<Request> for ProxyService {
+    type Output = Response;
+    type Error = Infallible;
+
+    async fn serve(&self, req: Request) -> Result<Response, Infallible> {
+        let start = Instant::now();
+
+        // Capture access-log metadata before the request is consumed.
+        let peer_ip = client_ip(&req);
+        let method = req.method().clone();
+        let path = req.uri().path_or_root().to_string();
+        let user_agent = header_value_or_dash(req.headers().get(header::USER_AGENT));
+        let referer = header_value_or_dash(req.headers().get(header::REFERER));
+
+        // Run the proxy logic. `serve_inner` returns access metadata only for
+        // requests that were actually proxied (reached a backend, incl. 502);
+        // rejected requests (444) return `None` and are logged at WARN inside
+        // `serve_inner` instead, so the access log contains only proxied requests.
+        let (resp, access) = self.serve_inner(req).await;
+
+        let resp = match access {
+            Some(acc) => {
+                // Proxied request (success, 502, or 504): wrap the response body
+                // so the access line is emitted once the body has been fully
+                // streamed to the client — with the count of bytes actually sent
+                // (not a `Content-Length` header, which is absent for chunked
+                // transfers) and the total request duration (headers + body).
+                // `serve_inner` already applied the idle-timeout wrapper to a
+                // successful backend body; the 502/504 bodies are empty, which
+                // `CountingBody` counts as 0 bytes (correct — nothing streamed).
+                let ctx = AccessLogContext {
+                    start,
+                    peer_ip,
+                    method,
+                    path,
+                    domain: acc.domain,
+                    backend: acc.backend,
+                    status: resp.status().as_u16(),
+                    referer,
+                    user_agent,
+                };
+                let on_complete = move |bytes: u64| {
+                    let duration_ms = ctx.start.elapsed().as_secs_f64() * 1000.0;
+                    tracing::info!(
+                        target: crate::logging::ACCESS_LOG_TARGET,
+                        remote_addr = ?ctx.peer_ip,
+                        method = %ctx.method,
+                        path = %ctx.path,
+                        domain = %ctx.domain,
+                        backend = %ctx.backend,
+                        status = ctx.status,
+                        bytes = bytes,
+                        duration_ms = format!("{duration_ms:.3}"),
+                        referer = %ctx.referer,
+                        user_agent = %ctx.user_agent,
+                        "request",
+                    );
+                };
+                resp.map(|b| Body::new(CountingBody::new(b, on_complete)))
+            }
+            // Rejected (444): no access-log entry (logged at WARN inside
+            // `serve_inner`), and no body wrapping needed.
+            None => resp,
+        };
+
+        Ok(resp)
+    }
+}
+
+impl ProxyService {
+    /// Inner proxy logic: Host/SNI enforcement + path-prefix routing + forwarding
+    /// to the backend. Returns the response plus access metadata when the request
+    /// was actually proxied (reached a backend, including 502). Rejected requests
+    /// (444) return `(close_444(), None)` and are logged at WARN here rather than
+    /// producing an access-log entry.
+    async fn serve_inner(&self, req: Request) -> (Response, Option<AccessInfo>) {
+        // SNI as negotiated by the TLS handshake. The acceptor stored the parsed
+        // ClientHello into `SecureTransport` (see `with_store_client_hello` in
+        // main.rs), which rama propagates onto the request's extensions.
+        // Normalized to lowercase so it matches the (lowercase) config keys.
+        let sni = req
+            .extensions()
+            .get_ref::<SecureTransport>()
+            .and_then(|st| st.client_hello())
+            .and_then(|ch| ch.ext_server_name())
+            .map(|d| crate::normalize_domain_name(d.as_str()));
+
+        // Resolve the request's target authority, normalized to the hostname only
+        // (lowercase, no port, no trailing dot).
+        //
+        // The wire location of the authority depends on the HTTP version:
+        //   - HTTP/1.x origin-form: `GET /path HTTP/1.1` — the target
+        //     carries no authority; it comes from the `Host:` header.
+        //   - HTTP/1.x absolute-form: `GET http://host/path HTTP/1.1` —
+        //     the URI itself carries the authority (and the `Host:` header, if
+        //     also present, MUST agree with it per RFC 7230 §5.4).
+        //   - HTTP/2: the `:authority` pseudo-header, which rama parses into
+        //     `req.uri().authority()`. There is no `Host:` header on a
+        //     well-formed h2 request, but rama does NOT strip or validate one
+        //     if a client (mis)behaves by sending both — so we treat a
+        //     mismatch between the URI authority and a client-sent `Host:` as a
+        //     malformed/smuggling signal and reject it (→ 444), per RFC 9113.
+        //
+        // We therefore prefer the URI authority when present (covers h2 and h1
+        // absolute-form), falling back to the `Host:` header (covers h1
+        // origin-form). If both are present and disagree, fail closed.
+        let uri_host = req
+            .uri()
+            .host()
+            .map(|h| crate::normalize_domain_name(&h.to_str()));
+        let header_host = req
+            .headers()
+            .get(header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .map(|h| {
+                // Strip a :port suffix if present (Host is host[:port]).
+                let bare = h.split(':').next().unwrap_or(h);
+                crate::normalize_domain_name(bare)
+            });
+
+        let host = match (uri_host, header_host) {
+            (Some(u), Some(h)) if u == h => Some(u),
+            (Some(u), Some(h)) => {
+                // Both present but disagree: malformed (RFC 7230 §5.4 for h1
+                // absolute-form, RFC 9113 for h2 :authority vs Host). Reject
+                // rather than guess — a divergence here is a smuggling signal.
+                tracing::warn!(uri_host = %u, header_host = %h, "authority/host mismatch -> 444");
+                return (close_444(), None);
+            }
+            (Some(u), None) => Some(u),
+            (None, Some(h)) => Some(h),
+            (None, None) => None,
+        };
+
+        // Resolve the destination. The core invariant — SNI must equal the
+        // request authority whenever both are present — is unchanged: a
+        // divergence is a smuggling signal and is rejected with 444 regardless
+        // of any `[default]`/`[service]` config. Within that constraint, the
+        // destination is one of: (a) the reserved `[service]` domain, answered
+        // by the proxy itself with built-in content; (b) a configured domain,
+        // proxied to its backend; (c) the `[default]` catch-all backend; or
+        // (d) the reserved no-domain default route (`reserve_default`); else
+        // fail closed with 444 (the historical behaviour).
+        //
+        // Precedence: the exact service domain wins over proxying; for an
+        // unmatched host, `reserve_default` shadows the `[default]` backend.
+        //
+        // Load the *current* ArcSwap snapshots once per request — a SIGHUP
+        // config reload swaps the ArcSwaps, so the very next request sees the
+        // new routing table while this request keeps its consistent snapshot.
+        let backends = self.backends.load();
+        let default = self.default_route.load();
+        let service = self.service.load();
+        // Extract the (owned) reserved-domain name and reserve_default flag.
+        // `ArcSwap<Option<_>>` stores `Arc<Option<_>>`, so `load()` yields a
+        // `Guard<Arc<Option<_>>>`: `&**service` derefs the guard, then the `Arc`,
+        // to the guarded `Option<ServiceConfig>` by reference so nothing is moved;
+        // cloning the name keeps the borrow of `service` short.
+        let (service_domain, reserve_default) = match &**service {
+            Some(svc) => (svc.name.clone(), svc.reserve_default),
+            None => (None, false),
+        };
+
+        let domain = match (sni.as_deref(), host.as_deref()) {
+            (Some(s), Some(h)) if s == h => {
+                // Reserved service domain: answered by the proxy itself.
+                if service_domain.as_deref() == Some(s) {
+                    return self.serve_reserved(&req, s);
+                }
+                if backends.contains_key(s) {
+                    s.to_string()
+                } else if reserve_default {
+                    return self.serve_reserved(&req, s);
+                } else if default.is_some() {
+                    s.to_string()
+                } else {
+                    tracing::warn!(sni = ?sni, host = ?host, "domain not configured -> 444");
+                    return (close_444(), None);
+                }
+            }
+            (Some(_), Some(_)) => {
+                tracing::warn!(sni = ?sni, host = ?host, "host/sni mismatch -> 444");
+                return (close_444(), None);
+            }
+            (Some(s), None) | (None, Some(s)) => {
+                if service_domain.as_deref() == Some(s) {
+                    return self.serve_reserved(&req, s);
+                }
+                if backends.contains_key(s) {
+                    s.to_string()
+                } else if reserve_default {
+                    return self.serve_reserved(&req, s);
+                } else if default.is_some() {
+                    s.to_string()
+                } else {
+                    tracing::warn!(sni = ?sni, host = ?host, "domain not configured -> 444");
+                    return (close_444(), None);
+                }
+            }
+            (None, None) => {
+                tracing::warn!("no SNI and no request authority -> 444");
+                return (close_444(), None);
+            }
+        };
+
+        // Akamai HTTP/2 fingerprint. Unlike JA3/JA4/PeetPrint (TLS-layer, from
+        // the ClientHello at the peek stage), this is an HTTP/2-layer
+        // fingerprint: rama's h2 server captures the client's initial SETTINGS
+        // frame, WINDOW_UPDATE, and PRIORITY frames into `EarlyFrameCapture`
+        // and the first request's pseudo-header order into `PseudoHeaderOrder`,
+        // both auto-inserted into the request Extensions (no capture layer to
+        // wire — confirmed in rama-http-core h2/server.rs + proto/streams).
+        // `AkamaiH2::compute` reads them; on a non-h2 request (or one missing
+        // the captured frames) it returns an error, which we treat as "no h2
+        // fingerprint for this request" (logged once at DEBUG so it's visible
+        // if someone is debugging why a fingerprint is absent, but not noisy at
+        // the default INFO level).
+        //
+        // This is a SEPARATE log line from the TLS fingerprint (which runs at
+        // the peek stage and covers rejected connections too). The Akamai h2
+        // fingerprint can only exist for accepted h2 requests — HTTP/1.1 has
+        // no SETTINGS frame, and rejected connections fail the handshake before
+        // any HTTP/2 data arrives. That's inherent to an h2 fingerprint, not a
+        // bug. See README "Fingerprints" for the full picture.
+        let peer_ip = client_ip(&req);
+        match AkamaiH2::compute(req.extensions()) {
+            Ok(akamai) => tracing::info!(
+                akamai.h2.hash = %akamai,
+                akamai.h2.raw = %format!("{akamai:?}"),
+                source_ip = ?peer_ip,
+                domain = %domain,
+                "h2 fingerprint",
+            ),
+            Err(e) => tracing::debug!(
+                error = %e,
+                source_ip = ?peer_ip,
+                domain = %domain,
+                "akamai h2 fingerprint not available",
+            ),
+        }
+
+        // The request's path (captured before the URI rewrite) is used both for
+        // path-prefix routing and to build the upstream URI. `path_or_root()`
+        // normalizes an empty path to "/", so prefix matching always sees a
+        // leading slash.
+        let path = req.uri().path_or_root();
+
+        // Resolve the routing config and pick the backend: the domain's
+        // longest-matching path-prefix route, or its default backend. For a
+        // host that matched no configured domain, the `[default]` catch-all's
+        // routing config is used (with the same path-prefix semantics).
+        let route_cfg = match backends.get(&domain) {
+            Some(rc) => rc,
+            None => match default.as_ref() {
+                // A `[default]` existed for the unmatched domain (guaranteed by
+                // the resolution match above); use it to preserve path-routing.
+                Some(rc) => rc,
+                // Defensive only: never panic.
+                None => {
+                    tracing::warn!(%domain, "domain missing from backend map and no default route -> 444");
+                    return (close_444(), None);
+                }
+            },
+        };
+        // forward_host / forward_port are read into locals so the borrow of
+        // `route_cfg` ends here (before the await below), keeping the future Send.
+        let forward_host = route_cfg.forward_host;
+        let forward_port = route_cfg.forward_port;
+        // Resolve the location for this path (longest matching prefix), then
+        // either answer directly (`return`) or forward to its `proxy_pass`
+        // backend. `select_location` borrows `route_cfg`; we extract owned
+        // values (the action) so the borrow ends before the await below,
+        // keeping the future Send.
+        let (https, backend) = match route_cfg.select_location(&path) {
+            Some(loc) => match &loc.action {
+                Action::Proxy { https, authority } => (*https, authority.clone()),
+                Action::Return { status, location } => {
+                    // nginx `return`: answer directly (not proxied → no access
+                    // log entry). Logged at INFO like the reserved service path.
+                    tracing::info!(%domain, status, "location return");
+                    return (return_response(*status, location.as_deref()), None);
+                }
+            },
+            None => {
+                // No location matched within this domain — nginx answers 404.
+                tracing::info!(%domain, %path, "no location matched -> 404");
+                return (return_response(404, None), None);
+            }
+        };
+
+        // Rewrite the URI to target the backend, preserving method / path /
+        // query / headers / body. The scheme comes from the `proxy_pass` URL
+        // (`https://` → TLS, `http://` → plain HTTP); the authority (host:port)
+        // is taken verbatim from that URL.
+        let scheme = if https { "https" } else { "http" };
+        let query = req.uri().query_or_empty();
+        let upstream = if query.is_empty() {
+            format!("{scheme}://{backend}{path}")
+        } else {
+            format!("{scheme}://{backend}{path}?{query}")
+        };
+        let mut req = req;
+        match upstream.parse() {
+            Ok(uri) => *req.uri_mut() = uri,
+            Err(e) => {
+                tracing::error!(error = ?e, upstream = %upstream, "bad upstream uri");
+                return (bad_gateway(), Some(AccessInfo { domain, backend }));
+            }
+        }
+
+        // Backends are plain HTTP/1.1 for this pass, so normalize the request
+        // version down to HTTP/1.1 regardless of what the client negotiated
+        // with us. Without this, a client that speaks HTTP/2 over TLS (e.g.
+        // Firefox — ALPN advertises `h2` first) would leave the request as
+        // `Version::HTTP_2`, and rama's client connector would then open an
+        // h2c (HTTP/2 cleartext, prior-knowledge) connection to the backend.
+        // A plain HTTP/1.1 backend cannot speak h2c, so the first response
+        // it writes is misparsed by the h2 codec as a malformed frame and the
+        // connection is torn down with `GoAway(b"", FRAME_SIZE_ERROR, ...)`.
+        // curl works only because it defaults to HTTP/1.1.
+        //
+        // `adapt_request_version` is rama's idiomatic h2<->h1 bridge: as well
+        // as setting the version it merges multiple `Cookie` headers (legal in h2,
+        // illegal in h1 per RFC 6265 §5.4), ensures a `Host` header is
+        // present, and strips connection-specific headers that are invalid on the wire
+        // version — so the request we forward is always a valid HTTP/1.1 request.
+        if let Err(e) = adapt_request_version(&mut req, Version::HTTP_11) {
+            tracing::error!(error = ?e, %domain, "failed to adapt request to HTTP/1.1");
+            return (bad_gateway(), Some(AccessInfo { domain, backend }));
+        }
+        // Preserve the original Host so the backend sees the public domain.
+        if let Ok(hv) = HeaderValue::from_str(&domain) {
+            req.headers_mut().insert(header::HOST, hv);
+        }
+
+        // Set trusted X-Forwarded-* headers from the actual TCP peer address
+        // (SocketInfo, propagated onto the request by rama's HTTP server from the
+        // accepted socket — the same source the fingerprint logger uses). We
+        // terminate TLS ourselves, so we are the authoritative source for the peer's
+        // IP and the wire protocol.
+        //
+        // Before setting our own headers, we strip ALL client-supplied
+        // `X-Forwarded-*` and `X-Real-IP` headers. This prevents spoofing:
+        // without this, a client could send e.g. `X-Forwarded-For: 1.2.3.4`
+        // and the backend would trust it as the peer IP. Removing every
+        // `X-Forwarded*` variant (not just the three we set) also closes
+        // gaps like `X-Forwarded-Host`, `X-Forwarded-Port`,
+        // `X-Forwarded-Server`, `X-Forwarded-Scheme`, etc.
+        //
+        // X-Forwarded-For is single-hop (just our peer's IP) for now: see the
+        // README for the tradeoff around continuing an existing client chain.
+        strip_forwarded_headers(req.headers_mut());
+
+        let peer_ip = client_ip(&req);
+        if let Some(ip) = peer_ip
+            && let Ok(hv) = HeaderValue::from_str(&ip.to_string())
+        {
+            req.headers_mut().insert(header::X_REAL_IP, hv.clone());
+            req.headers_mut().insert(header::X_FORWARDED_FOR, hv);
+        }
+        // "https" is a valid header value by construction, so from_static is infallible.
+        req.headers_mut()
+            .insert(header::X_FORWARDED_PROTO, HeaderValue::from_static("https"));
+
+        // Optional, per-domain X-Forwarded-Host / X-Forwarded-Port. They were just
+        // stripped above (with every other X-Forwarded-* variant), so the client
+        // cannot have spoofed them; here we optionally add trusted values. Default
+        // (false) leaves them absent — minimal surface — matching the "strip
+        // unless we have a reason to trust it" philosophy. Enable per domain in
+        // config only if the backend actually reads these headers.
+        //
+        // X-Forwarded-Port is set to 443 (the public TLS port we terminate),
+        // mirroring the X-Forwarded-Proto: https hardcoding. Correct for the
+        // standard production listener; harmless on non-standard test ports.
+        if forward_host && let Ok(hv) = HeaderValue::from_str(&domain) {
+            req.headers_mut()
+                .insert(HeaderName::from_static("x-forwarded-host"), hv);
+        }
+        if forward_port {
+            req.headers_mut().insert(
+                HeaderName::from_static("x-forwarded-port"),
+                HeaderValue::from_static("443"),
+            );
+        }
+
+        // Cap the request body with an idle timeout so a client that opens a
+        // connection then trickles data (a slowloris) can't hold this worker
+        // open: if no frame arrives within `body_idle_timeout` the body stream
+        // errors and the backend forward aborts. A steady upload is never
+        // interrupted — only a stalled one. Re-boxed into `Body` so the
+        // downstream client sees the same `Request<Body>` type. (The hard size
+        // cap is applied earlier, as a `BodyLimitLayer` around this service.)
+        let req = req.map(|b| self.idle_timeout_body(b));
+
+        // Reuse the shared, pooled client (keepalive across requests) and cap
+        // the wait for a backend response with a wall-clock deadline. A backend
+        // that accepts the connection but never responds (or is unreachable)
+        // would otherwise hold this worker indefinitely — a trivial DoS.
+        // `client.serve` returns once response *headers* arrive; the response
+        // body is then streamed back to the client and is itself capped by an
+        // idle timeout (below) so a backend that trickles the body can't hold
+        // the client connection open either.
+        match tokio::time::timeout(self.backend_timeout, self.client.serve(req)).await {
+            Ok(Ok(mut resp)) => {
+                // Strip hop-by-hop headers (RFC 7230 §6.1) the backend may have
+                // sent: `Connection`, `Keep-Alive`, `Proxy-*`, `TE`, `Trailer`,
+                // `Transfer-Encoding`, `Upgrade`, plus anything named in the
+                // `Connection` value list. A proxy must not forward these —
+                // e.g. a backend `Keep-Alive: timeout=5` would otherwise leak
+                // and advertise the backend's idle limit as the proxy's. This
+                // mirrors the request-side strip `adapt_request_version` does
+                // on version translation, applied here to the response path
+                // unconditionally (the backend speaks HTTP/1.1 to us, so its
+                // hop-by-hop headers are present and must be removed regardless
+                // of the client's HTTP version).
+                //
+                // EXCEPTION: a `101 Switching Protocols` (h1) / `200 OK`
+                // (h2 extended-CONNECT) response is a protocol upgrade. Its
+                // `Connection: upgrade` and `Upgrade: websocket` headers are
+                // REQUIRED by the handshake (RFC 6455 §1.3 / RFC 7230 §6.7) and
+                // the WebSocket tunnel relies on them being passed through to
+                // the client — so we do NOT strip upgrade responses. The tunnel
+                // is set up by the `UpgradeLayer` after the handshake; the raw
+                // bytes that follow are not HTTP and carry no hop-by-hop
+                // headers.
+                let is_upgrade = resp.status().as_u16() == 101
+                    || (resp.version() == Version::HTTP_2 && resp.status() == StatusCode::OK);
+                if !is_upgrade {
+                    strip_hop_by_hop_response_headers(resp.headers_mut());
+                }
+                (
+                    resp.map(|b| self.idle_timeout_body(b)),
+                    Some(AccessInfo { domain, backend }),
+                )
+            }
+            Ok(Err(e)) => {
+                tracing::error!(error = ?e, %domain, %backend, "backend request failed");
+                (bad_gateway(), Some(AccessInfo { domain, backend }))
+            }
+            Err(_elapsed) => {
+                tracing::error!(
+                    %domain,
+                    %backend,
+                    timeout_secs = self.backend_timeout.as_secs(),
+                    "backend request timed out",
+                );
+                (gateway_timeout(), Some(AccessInfo { domain, backend }))
+            }
+        }
+    }
+}
+
+/// nginx-style `return 444`: respond with status 444, `Connection: close`,
+/// and an empty body. No error page, nothing identifying.
+///
+/// Note: this is an HTTP-layer approximation. nginx's 444 closes the TCP
+/// connection without writing anything at all (not even a status line). We send a
+/// 444 status line + an empty body and then close. See README for the caveat
+/// and how it could be made stricter.
+impl ProxyService {
+    /// Serve a reserved (`[service]`) request: answered by the proxy *itself*
+    /// with built-in content (currently a hello-world placeholder) instead of
+    /// forwarding to a backend.
+    ///
+    /// Returns `None` for the access metadata (reserved requests aren't proxied,
+    /// so they carry no backend); they are logged at INFO here instead. This is
+    /// the mount point for future value-added routes (dashboard, `/health`) on
+    /// the reserved domain.
+    fn serve_reserved(&self, req: &Request, host: &str) -> (Response, Option<AccessInfo>) {
+        let path = req.uri().path_or_root();
+        tracing::info!(%host, %path, "serving reserved service response (hello world)");
+        (reserved_response(), None)
+    }
+}
+
+/// Reserved (`[service]`) response: a minimal hello-world page. A placeholder
+/// for future value-added routes (a dashboard, `/health`) mounted on the
+/// reserved domain — served by the proxy itself, never forwarded to a backend.
+fn reserved_response() -> Response {
+    let body = "<!doctype html><html><head><meta charset=\"utf-8\"><title>cauterp</title></head>\n\
+        <body><h1>Hello world</h1><p>This is the cauterp service domain. Dashboard and health \
+        routes will be served here.</p></body></html>";
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(
+            HeaderName::from_static("content-type"),
+            "text/html; charset=utf-8",
+        )
+        .header(HeaderName::from_static("cache-control"), "no-store")
+        .body(Body::from(body.to_string()))
+        .unwrap_or_else(|_| Response::new(Body::empty()))
+}
+
+/// nginx-style `return 444`: respond with status 444, `Connection: close`,
+fn close_444() -> Response {
+    Response::builder()
+        .status(StatusCode::from_u16(444).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR))
+        .header(header::CONNECTION, "close")
+        .body(Body::empty())
+        .unwrap_or_else(|_| Response::new(Body::empty()))
+}
+
+fn bad_gateway() -> Response {
+    Response::builder()
+        .status(StatusCode::BAD_GATEWAY)
+        .header(header::CONNECTION, "close")
+        .body(Body::empty())
+        .unwrap_or_else(|_| Response::new(Body::empty()))
+}
+
+/// 504 Gateway Timeout: the backend did not return response headers within
+/// the configured `--backend-timeout-secs`. Empty body, `Connection: close`
+/// — same minimal-surface shape as `bad_gateway()` and `close_444()`.
+fn gateway_timeout() -> Response {
+    Response::builder()
+        .status(StatusCode::GATEWAY_TIMEOUT)
+        .header(header::CONNECTION, "close")
+        .body(Body::empty())
+        .unwrap_or_else(|_| Response::new(Body::empty()))
+}
+
+/// nginx-style `return`: answer directly with a status (and an optional
+/// `Location` header for a redirect). Used by `[[domains.locations]]` entries
+/// with a `return` action. Empty body (like nginx's default for a bare
+/// `return <status>`). Not proxied → no access-log entry (logged at INFO at
+/// the call site).
+fn return_response(status: u16, location: Option<&str>) -> Response {
+    let mut builder =
+        Response::builder().status(StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR));
+    if let Some(loc) = location {
+        builder = builder.header(header::LOCATION, loc);
+    }
+    builder
+        .body(Body::empty())
+        .unwrap_or_else(|_| Response::new(Body::empty()))
+}
+
+/// Remove every `X-Forwarded-*` and `X-Real-IP` header from the request.
+///
+/// Called before we set our own trusted `X-Forwarded-*` headers, so a client
+/// cannot spoof proxy-forwarding metadata the backend might trust. Collects names
+/// first because `HeaderMap` cannot be mutated while iterating.
+fn strip_forwarded_headers(headers: &mut rama::http::HeaderMap) {
+    let to_remove: Vec<HeaderName> = headers
+        .iter()
+        .filter(|(name, _)| {
+            let s = name.as_str();
+            s.eq_ignore_ascii_case("x-real-ip") || s.to_ascii_lowercase().starts_with("x-forwarded")
+        })
+        .map(|(name, _)| name.clone())
+        .collect();
+    for name in to_remove {
+        headers.remove(&name);
+    }
+}
+
+/// Strip hop-by-hop headers from a backend response before forwarding it to the
+/// client (RFC 7230 §6.1).
+///
+/// Hop-by-hop headers are meaningful only for a single transport-level
+/// connection and must NOT be forwarded by a proxy. The fixed set is:
+/// `Connection`, `Keep-Alive`, `Proxy-Authenticate`, `Proxy-Authorization`,
+/// `TE`, `Transfer-Encoding`, and `Upgrade`. In addition, RFC 7230 §6.1 says
+/// any header *named* in the `Connection` header's value list is also
+/// hop-by-hop and must be removed (this is how a peer signals per-connection
+/// custom headers).
+///
+/// NOTE on `Trailer`: RFC 7230 §6.1 lists `Trailer` as hop-by-hop, but it is a
+/// *forward declaration* of which fields will appear in the chunked body's
+/// trailer section (§4.4), not a connection-control header. rama's HTTP/1.1
+/// encoder requires the `Trailer` header to know which trailer fields to write
+/// after the final chunk — stripping it silently drops all trailer fields. We
+/// therefore PRESERVE `Trailer` (and the trailer fields themselves, which flow
+/// through as `Frame::Trailers` in the body stream) so chunked trailers pass
+/// end-to-end. This matches nginx's behaviour.
+///
+/// Without this, a backend's `Keep-Alive: timeout=5` (the backend's own idle
+/// timeout) leaks to the client and advertises *the backend's* limit as if it
+/// were the proxy's, and `Proxy-Authenticate`/`Transfer-Encoding`/`Upgrade`
+/// etc. cross the proxy boundary where they don't belong. rama's HTTP/2 codec
+/// strips some of these for framing reasons, but that is incidental, not the
+/// deliberate RFC-mandated strip a proxy must do — and it does not cover the
+/// `Connection`-named headers or `Proxy-*` on the HTTP/1.1 path.
+///
+/// Collects names first because `HeaderMap` cannot be mutated while iterating.
+fn strip_hop_by_hop_response_headers(headers: &mut rama::http::HeaderMap) {
+    // Parse the `Connection` header first to learn which additional headers it
+    // names as per-connection (RFC 7230 §6.1). `Connection` itself is hop-by-hop
+    // and is removed along with the fixed set below.
+    let connection_named: Vec<HeaderName> = headers
+        .get_all(&header::CONNECTION)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|s| {
+            s.split(',')
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .filter_map(|t| HeaderName::from_bytes(t.as_bytes()).ok())
+        })
+        .collect();
+
+    let to_remove: Vec<HeaderName> = headers
+        .iter()
+        .map(|(name, _)| name.clone())
+        .filter(|name| {
+            let s = name.as_str();
+            // The fixed hop-by-hop set (RFC 7230 §6.1), EXCLUDING `Trailer`,
+            // which is preserved so chunked trailers work end-to-end (see the
+            // function-level doc comment).
+            matches!(
+                s,
+                "connection"
+                    | "keep-alive"
+                    | "proxy-authenticate"
+                    | "proxy-authorization"
+                    | "te"
+                    | "transfer-encoding"
+                    | "upgrade"
+            ) || connection_named.iter().any(|c| c == name)
+        })
+        .collect();
+    for name in to_remove {
+        headers.remove(&name);
+    }
+}
+
+/// Extract a header value as an owned `String`, returning `"-"` (nginx
+/// access-log convention for missing fields) if the header is absent.
+fn header_value_or_dash(value: Option<&HeaderValue>) -> String {
+    value
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned)
+        .unwrap_or_else(|| "-".to_string())
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Build a `ResolvedLocation` that proxies `path` to `proxy_pass`.
+    fn loc_proxy(path: &str, proxy_pass: &str) -> ResolvedLocation {
+        let https = proxy_pass.starts_with("https://");
+        let authority = proxy_pass
+            .split("://")
+            .nth(1)
+            .unwrap_or(proxy_pass)
+            .trim_end_matches('/')
+            .to_string();
+        ResolvedLocation {
+            path: path.to_string(),
+            action: Action::Proxy { https, authority },
+        }
+    }
+
+    /// Build a `ResolvedLocation` that `return`s `status` (optional redirect).
+    fn loc_return(path: &str, status: u16, location: Option<&str>) -> ResolvedLocation {
+        ResolvedLocation {
+            path: path.to_string(),
+            action: Action::Return {
+                status,
+                location: location.map(str::to_string),
+            },
+        }
+    }
+
+    /// Build a `RouteConfig` from `(path, proxy_pass)` pairs with forwarding
+    /// off. Pairs must already be longest-first (the loader sorts; tests pass
+    /// them sorted).
+    fn rc_proxy(pairs: &[(&str, &str)]) -> RouteConfig {
+        RouteConfig {
+            locations: pairs.iter().map(|(p, u)| loc_proxy(p, u)).collect(),
+            forward_host: false,
+            forward_port: false,
+        }
+    }
+
+    // --- reserved_response (the [service] placeholder) --------------------------
+
+    #[test]
+    fn reserved_response_is_hello_world() {
+        let resp = reserved_response();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers().get("content-type").and_then(|v| v.to_str().ok()),
+            Some("text/html; charset=utf-8")
+        );
+        assert_eq!(resp.headers().get("cache-control").and_then(|v| v.to_str().ok()), Some("no-store"));
+        assert!(resp.body().size_hint().lower() > 0, "body should be non-empty");
+    }
+
+    // --- prefix_matches: the segment-boundary decision (Q2) -----------------
+
+    #[test]
+    fn prefix_matches_root_matches_everything() {
+        assert!(prefix_matches("/", "/"));
+        assert!(prefix_matches("/", "/anything"));
+        assert!(prefix_matches("/", "/a/b/c"));
+    }
+
+    #[test]
+    fn prefix_matches_exact_equality() {
+        assert!(prefix_matches("/api", "/api"));
+        assert!(prefix_matches("/admin", "/admin"));
+        assert!(prefix_matches("/a/b/c", "/a/b/c"));
+    }
+
+    #[test]
+    fn prefix_matches_segment_boundary_includes_descendants() {
+        // `/api` matches `/api/...` (the next byte is `/`).
+        assert!(prefix_matches("/api", "/api/"));
+        assert!(prefix_matches("/api", "/api/users"));
+        assert!(prefix_matches("/api", "/api/users/42"));
+    }
+
+    #[test]
+    fn prefix_matches_segment_boundary_excludes_lookalikes() {
+        // NOT `/api-v2`, `/apiv2`, `/api2` (next byte is not `/`).
+        assert!(!prefix_matches("/api", "/api-v2"));
+        assert!(!prefix_matches("/api", "/apiv2"));
+        assert!(!prefix_matches("/api", "/api2"));
+        // A shorter path does not match a longer prefix.
+        assert!(!prefix_matches("/api", "/ap"));
+        assert!(!prefix_matches("/api", "/a"));
+        assert!(!prefix_matches("/api", "/"));
+    }
+// --- RouteConfig::select_location: longest-match, no fallback -----------
+
+    #[test]
+    fn select_location_no_match_returns_none() {
+        // No location -> None (the proxy answers 404, like nginx).
+        let c = rc_proxy(&[]);
+        assert!(c.select_location("/").is_none());
+        assert!(c.select_location("/api").is_none());
+    }
+
+    #[test]
+    fn select_location_root_matches_everything() {
+        let c = rc_proxy(&[("/", "http://127.0.0.1:8080")]);
+        assert!(c.select_location("/").is_some());
+        assert!(c.select_location("/api").is_some());
+        assert!(c.select_location("/anything/here").is_some());
+    }
+
+    #[test]
+    fn select_location_segment_boundary_excludes_nonmatch() {
+        // `/api-v2` must NOT be swallowed by `/api`.
+        let c = rc_proxy(&[("/api", "http://127.0.0.1:5000")]);
+        assert!(c.select_location("/api-v2").is_none());
+        assert!(c.select_location("/apiv2").is_none());
+        assert!(c.select_location("/api").is_some());
+        assert!(c.select_location("/api/users").is_some());
+    }
+
+    #[test]
+    fn select_location_longest_match_wins() {
+        // Longest prefix first (as the loader sorts).
+        let c = rc_proxy(&[
+            ("/admin", "http://127.0.0.1:6000"),
+            ("/api", "http://127.0.0.1:5000"),
+        ]);
+        let m = |p: &str| c.select_location(p).map(|l| l.path.as_str());
+        assert_eq!(m("/"), None);
+        assert_eq!(m("/api"), Some("/api"));
+        assert_eq!(m("/api/users"), Some("/api"));
+        assert_eq!(m("/admin"), Some("/admin"));
+        assert_eq!(m("/admin/x"), Some("/admin"));
+    }
+
+    #[test]
+    fn select_location_nested_prefixes_longest_wins() {
+        let c = rc_proxy(&[
+            ("/api/v1", "http://127.0.0.1:7100"),
+            ("/api", "http://127.0.0.1:5000"),
+        ]);
+        let m = |p: &str| c.select_location(p).map(|l| l.path.as_str());
+        assert_eq!(m("/api/v1"), Some("/api/v1"));
+        assert_eq!(m("/api/v1/users"), Some("/api/v1"));
+        assert_eq!(m("/api/v2/users"), Some("/api"));
+        assert_eq!(m("/api/users"), Some("/api"));
+        assert_eq!(m("/api"), Some("/api"));
+    }
+
+    #[test]
+    fn select_location_action_proxy_carries_scheme_and_authority() {
+        let c = rc_proxy(&[("/api", "https://10.0.0.5:8443")]);
+        let loc = c.select_location("/api").expect("match");
+        match &loc.action {
+            Action::Proxy { https, authority } => {
+                assert!(*https, "https:// scheme -> https=true");
+                assert_eq!(authority, "10.0.0.5:8443");
+            }
+            Action::Return { .. } => panic!("expected Proxy action"),
+        }
+    }
+
+    #[test]
+    fn select_location_action_return_carries_status_and_location() {
+        let c = RouteConfig {
+            locations: vec![loc_return("/old", 301, Some("https://new.example.com/"))],
+            forward_host: false,
+            forward_port: false,
+        };
+        let loc = c.select_location("/old").expect("match");
+        match &loc.action {
+            Action::Return { status, location } => {
+                assert_eq!(*status, 301);
+                assert_eq!(location.as_deref(), Some("https://new.example.com/"));
+            }
+            Action::Proxy { .. } => panic!("expected Return action"),
+        }
+    }
+
+// --- resolve_location: proxy_pass URL parsing ---------------------------
+
+    #[test]
+    fn resolve_location_parses_http_and_https() {
+        let http = Location {
+            path: "/".into(),
+            proxy_pass: Some("http://127.0.0.1:8080".into()),
+            return_: None,
+        };
+        let r = resolve_location(&http, "/").unwrap();
+        match r.action {
+            Action::Proxy { https, authority } => {
+                assert!(!https);
+                assert_eq!(authority, "127.0.0.1:8080");
+            }
+            Action::Return { .. } => panic!("expected Proxy"),
+        }
+
+        let https = Location {
+            path: "/".into(),
+            proxy_pass: Some("https://10.0.0.5:8443".into()),
+            return_: None,
+        };
+        let r = resolve_location(&https, "/").unwrap();
+        match r.action {
+            Action::Proxy { https, authority } => {
+                assert!(https);
+                assert_eq!(authority, "10.0.0.5:8443");
+            }
+            Action::Return { .. } => panic!("expected Proxy"),
+        }
+    }
+
+    #[test]
+    fn resolve_location_parses_return_status_and_redirect() {
+        let s = Location {
+            path: "/x".into(),
+            proxy_pass: None,
+            return_: Some(Return::Status(404)),
+        };
+        let r = resolve_location(&s, "/x").unwrap();
+        match r.action {
+            Action::Return { status, location } => {
+                assert_eq!(status, 404);
+                assert!(location.is_none());
+            }
+            Action::Proxy { .. } => panic!("expected Return"),
+        }
+
+        let redir = Location {
+            path: "/old".into(),
+            proxy_pass: None,
+            return_: Some(Return::Redirect {
+                status: 301,
+                location: "https://new.example.com/".into(),
+            }),
+        };
+        let r = resolve_location(&redir, "/old").unwrap();
+        match r.action {
+            Action::Return { status, location } => {
+                assert_eq!(status, 301);
+                assert_eq!(location.as_deref(), Some("https://new.example.com/"));
+            }
+            Action::Proxy { .. } => panic!("expected Return"),
+        }
+    }
+
+    #[test]
+    fn resolve_location_rejects_both_or_neither() {
+        let both = Location {
+            path: "/".into(),
+            proxy_pass: Some("http://h:1".into()),
+            return_: Some(Return::Status(204)),
+        };
+        assert!(resolve_location(&both, "/").is_err());
+
+        let neither = Location {
+            path: "/".into(),
+            proxy_pass: None,
+            return_: None,
+        };
+        assert!(resolve_location(&neither, "/").is_err());
+    }
+
+    #[test]
+    fn resolve_location_rejects_bad_scheme_or_missing_host() {
+        let ftp = Location {
+            path: "/".into(),
+            proxy_pass: Some("ftp://h:1".into()),
+            return_: None,
+        };
+        assert!(resolve_location(&ftp, "/").is_err());
+
+        let no_host = Location {
+            path: "/".into(),
+            proxy_pass: Some("http://".into()),
+            return_: None,
+        };
+        assert!(resolve_location(&no_host, "/").is_err());
+    }
+
+    #[test]
+    fn resolve_location_rejects_bad_status() {
+        let bad = Location {
+            path: "/".into(),
+            proxy_pass: None,
+            return_: Some(Return::Status(99)),
+        };
+        assert!(resolve_location(&bad, "/").is_err());
+    }
+    // --- strip_forwarded_headers: spoofing protection -----------------------
+
+    #[test]
+    fn strip_forwarded_headers_removes_all_x_forwarded_and_x_real_ip() {
+        let mut h = rama::http::HeaderMap::new();
+        // Every X-Forwarded-* variant a client might spoof + X-Real-IP.
+        h.insert(header::X_REAL_IP, HeaderValue::from_static("9.9.9.9"));
+        h.insert(header::X_FORWARDED_FOR, HeaderValue::from_static("9.9.9.9"));
+        h.insert(
+            HeaderName::from_static("x-forwarded-host"),
+            HeaderValue::from_static("evil.com"),
+        );
+        h.insert(
+            HeaderName::from_static("x-forwarded-port"),
+            HeaderValue::from_static("9999"),
+        );
+        h.insert(
+            HeaderName::from_static("x-forwarded-proto"),
+            HeaderValue::from_static("http"),
+        );
+        h.insert(
+            HeaderName::from_static("x-forwarded-server"),
+            HeaderValue::from_static("evil"),
+        );
+        h.insert(
+            HeaderName::from_static("x-forwarded-scheme"),
+            HeaderValue::from_static("http"),
+        );
+        // Non-forwarded headers that MUST survive the strip.
+        h.insert(header::HOST, HeaderValue::from_static("example.local"));
+        h.insert(header::USER_AGENT, HeaderValue::from_static("curl/8"));
+        h.insert(header::ACCEPT, HeaderValue::from_static("*/*"));
+
+        strip_forwarded_headers(&mut h);
+
+        // All forwarding headers gone (a client cannot spoof any of them).
+        assert!(h.get("x-real-ip").is_none());
+        assert!(h.get("x-forwarded-for").is_none());
+        assert!(h.get("x-forwarded-host").is_none());
+        assert!(h.get("x-forwarded-port").is_none());
+        assert!(h.get("x-forwarded-proto").is_none());
+        assert!(h.get("x-forwarded-server").is_none());
+        assert!(h.get("x-forwarded-scheme").is_none());
+        // Legitimate headers untouched.
+        assert_eq!(h.get("host").unwrap(), "example.local");
+        assert_eq!(h.get("user-agent").unwrap(), "curl/8");
+        assert_eq!(h.get("accept").unwrap(), "*/*");
+    }
+
+    #[test]
+    fn strip_forwarded_headers_is_a_noop_when_none_present() {
+        let mut h = rama::http::HeaderMap::new();
+        h.insert(header::HOST, HeaderValue::from_static("example.local"));
+        strip_forwarded_headers(&mut h);
+        assert_eq!(h.get("host").unwrap(), "example.local");
+        assert_eq!(h.len(), 1);
+    }
+
+    // --- strip_hop_by_hop_response_headers: RFC 7230 §6.1 ---------------------
+
+    #[test]
+    fn strip_hop_by_hop_removes_fixed_set() {
+        let mut h = rama::http::HeaderMap::new();
+        // The RFC 7230 §6.1 fixed hop-by-hop set — all must be stripped, EXCEPT
+        // `Trailer`, which is preserved so chunked trailers work end-to-end.
+        h.insert(header::CONNECTION, HeaderValue::from_static("keep-alive"));
+        h.insert(
+            HeaderName::from_static("keep-alive"),
+            HeaderValue::from_static("timeout=5"),
+        );
+        h.insert(
+            HeaderName::from_static("proxy-authenticate"),
+            HeaderValue::from_static("Basic"),
+        );
+        h.insert(
+            HeaderName::from_static("proxy-authorization"),
+            HeaderValue::from_static("Bearer x"),
+        );
+        h.insert(header::TE, HeaderValue::from_static("trailers"));
+        h.insert(header::TRAILER, HeaderValue::from_static("X-Foo"));
+        h.insert(
+            header::TRANSFER_ENCODING,
+            HeaderValue::from_static("chunked"),
+        );
+        h.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
+        // End-to-end headers that MUST survive.
+        h.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+        h.insert(header::ETAG, HeaderValue::from_static("\"abc\""));
+        h.insert(
+            HeaderName::from_static("x-backend-real"),
+            HeaderValue::from_static("preserved"),
+        );
+
+        strip_hop_by_hop_response_headers(&mut h);
+
+        for gone in [
+            "connection",
+            "keep-alive",
+            "proxy-authenticate",
+            "proxy-authorization",
+            "te",
+            "transfer-encoding",
+            "upgrade",
+        ] {
+            assert!(h.get(gone).is_none(), "{gone} should be stripped");
+        }
+        // `Trailer` is PRESERVED (it announces chunked trailer fields).
+        assert_eq!(h.get("trailer").unwrap(), "X-Foo");
+        assert_eq!(h.get("content-type").unwrap(), "text/plain");
+        assert_eq!(h.get("etag").unwrap(), "\"abc\"");
+        assert_eq!(h.get("x-backend-real").unwrap(), "preserved");
+    }
+
+    #[test]
+    fn strip_hop_by_hop_removes_headers_named_in_connection() {
+        // RFC 7230 §6.1: a header named in the `Connection` value list is also
+        // hop-by-hop and must be removed, even if it's not in the fixed set.
+        let mut h = rama::http::HeaderMap::new();
+        h.insert(
+            header::CONNECTION,
+            HeaderValue::from_static("keep-alive, X-Custom-Hop, foo"),
+        );
+        h.insert(
+            HeaderName::from_static("x-custom-hop"),
+            HeaderValue::from_static("leak?"),
+        );
+        h.insert(
+            HeaderName::from_static("foo"),
+            HeaderValue::from_static("bar"),
+        );
+        // A header NOT named in Connection — must survive.
+        h.insert(
+            HeaderName::from_static("x-keep"),
+            HeaderValue::from_static("yes"),
+        );
+
+        strip_hop_by_hop_response_headers(&mut h);
+
+        // Connection itself + the two it named are gone.
+        assert!(h.get("connection").is_none());
+        assert!(h.get("x-custom-hop").is_none());
+        assert!(h.get("foo").is_none());
+        // Unrelated header preserved.
+        assert_eq!(h.get("x-keep").unwrap(), "yes");
+    }
+
+    #[test]
+    fn strip_hop_by_hop_is_a_noop_when_none_present() {
+        let mut h = rama::http::HeaderMap::new();
+        h.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+        strip_hop_by_hop_response_headers(&mut h);
+        assert_eq!(h.get("content-type").unwrap(), "text/plain");
+        assert_eq!(h.len(), 1);
+    }
+
+    #[test]
+    fn strip_hop_by_hop_connection_names_are_case_insensitive() {
+        // Header names are case-insensitive; the Connection list tokens are
+        // too. `Upgrade` named as `UPGRADE` must still match the `upgrade`
+        // header being present.
+        let mut h = rama::http::HeaderMap::new();
+        h.insert(
+            header::CONNECTION,
+            HeaderValue::from_static("Keep-Alive, UPGRADE"),
+        );
+        h.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
+        h.insert(
+            HeaderName::from_static("keep-alive"),
+            HeaderValue::from_static("timeout=5"),
+        );
+        strip_hop_by_hop_response_headers(&mut h);
+        assert!(h.get("connection").is_none());
+        assert!(h.get("upgrade").is_none());
+        assert!(h.get("keep-alive").is_none());
+    }
+
+    // --- CountingBody: streamed-byte counting + fire-once completion ----------
+    //
+    // These drive a `CountingBody` directly (no HTTP server) to verify the
+    // byte count and the exactly-once completion semantics that the access log
+    // relies on for streaming/chunked responses.
+
+    #[tokio::test]
+    async fn counting_body_counts_data_bytes_and_fires_on_completion() {
+        use rama::http::body::util::BodyExt;
+        use std::sync::Mutex;
+
+        let received = Arc::new(Mutex::new(None::<u64>));
+        let r = Arc::clone(&received);
+        // "hello world" is 11 bytes; a `Full` body emits one DATA frame.
+        let counting = CountingBody::new(Body::from("hello world"), move |bytes: u64| {
+            *r.lock().unwrap() = Some(bytes);
+        });
+        // Drive the body to end-of-stream: poll_frame returns Ready(None) and
+        // fires the callback with the counted data bytes.
+        let _ = counting.collect().await;
+        assert_eq!(*received.lock().unwrap(), Some(11));
+    }
+
+    #[tokio::test]
+    async fn counting_body_fires_on_early_drop_with_bytes_so_far() {
+        use rama::http::body::util::BodyExt;
+        use std::sync::Mutex;
+
+        let received = Arc::new(Mutex::new(None::<u64>));
+        let r = Arc::clone(&received);
+        let mut counting = CountingBody::new(Body::from("hello world"), move |bytes: u64| {
+            *r.lock().unwrap() = Some(bytes);
+        });
+        // Pull only the DATA frame, then drop without reaching end-of-stream —
+        // simulating a client disconnect mid-response. CompletionGuard::drop
+        // fires the callback with the bytes already counted.
+        let _ = counting.frame().await;
+        drop(counting);
+        assert_eq!(*received.lock().unwrap(), Some(11));
+    }
+
+    #[tokio::test]
+    async fn counting_body_empty_body_fires_with_zero_bytes() {
+        use rama::http::body::util::BodyExt;
+        use std::sync::Mutex;
+
+        let received = Arc::new(Mutex::new(None::<u64>));
+        let r = Arc::clone(&received);
+        let counting = CountingBody::new(Body::empty(), move |bytes: u64| {
+            *r.lock().unwrap() = Some(bytes);
+        });
+        let _ = counting.collect().await;
+        // An empty body (e.g. a 502/504 response) counts 0 streamed bytes.
+        assert_eq!(*received.lock().unwrap(), Some(0));
+    }
+
+    #[tokio::test]
+    async fn counting_body_fires_exactly_once() {
+        use rama::http::body::util::BodyExt;
+        use std::sync::Mutex;
+
+        // A normal completion fires in poll_frame(Ready(None)); the subsequent
+        // Drop of the body must NOT fire the callback a second time.
+        let received = Arc::new(Mutex::new(0u32));
+        let r = Arc::clone(&received);
+        let counting = CountingBody::new(Body::from("x"), move |_bytes: u64| {
+            *r.lock().unwrap() += 1;
+        });
+        let _ = counting.collect().await;
+        assert_eq!(*received.lock().unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn counting_body_counts_multi_chunk_body() {
+        use rama::http::body::util::BodyExt;
+        use std::sync::Mutex;
+
+        // A body that yields several DATA frames must sum every frame's bytes,
+        // not just the first — the case the access log cares about for chunked
+        // transfers (each chunk is its own DATA frame).
+        let received = Arc::new(Mutex::new(None::<u64>));
+        let r = Arc::clone(&received);
+        let stream = rama::futures::stream::iter([
+            Ok::<_, std::convert::Infallible>(Bytes::from("aaaa")), // 4
+            Ok(Bytes::from("bbb")),                                 // 3
+            Ok(Bytes::from("cc")),                                  // 2
+        ]);
+        let body = Body::from_stream(stream);
+        let counting = CountingBody::new(body, move |bytes: u64| {
+            *r.lock().unwrap() = Some(bytes);
+        });
+        let _ = counting.collect().await;
+        assert_eq!(*received.lock().unwrap(), Some(9));
+    }
+}

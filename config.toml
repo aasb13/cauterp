@@ -1,0 +1,138 @@
+# Example configuration for cauterp.
+#
+# Each [[domains]] entry maps a domain (the TLS SNI hostname, and the HTTP
+# Host header) to one or more nginx-style `location` blocks that decide where
+# matching requests are forwarded (or answered directly).
+#
+# Certificate files for each domain are loaded, at startup, from:
+#   certs/<domain>/fullchain.pem
+#   certs/<domain>/privkey.pem
+#
+# If a domain appears here but its certificate files are missing or unreadable on
+# disk, startup fails loudly. If a TLS ClientHello arrives with an SNI that is NOT
+# listed here (or carries no SNI at all), the TLS handshake is failed closed: no
+# certificate is presented and no domain is leaked back to the scanner. See
+# README.md for the full list of implemented vs. TODO security properties.
+#
+# Each entry may optionally specify explicit cert/key paths (e.g. to point at
+# Certbot's /etc/letsencrypt/live/<domain>/ layout without symlinking). When
+# omitted, the certs/<domain>/{fullchain,privkey}.pem convention is used:
+#
+#   [[domains]]
+#   name = "littlest.strangled.net"
+#   cert_path = "/etc/letsencrypt/live/littlest.strangled.net/fullchain.pem"
+#   key_path  = "/etc/letsencrypt/live/littlest.strangled.net/privkey.pem"
+#   [[domains.locations]]
+#   proxy_pass = "http://127.0.0.1:4000"
+
+# --- Location blocks (nginx-style) -----------------------------------------
+# A `[[domains.locations]]` block matches a URL path prefix and either proxies
+# or answers directly. `path` defaults to `/` (match every path) when omitted.
+# Longest matching prefix wins; a path that matches no location gets a 404
+# (like nginx). Segment-boundary match: `/api` matches `/api` and `/api/...`
+# but NOT `/api-v2`. The request path is forwarded to the backend unmodified
+# (no rewrite, no regex, no query-string routing).
+#
+# Exactly one of these actions per location:
+#   proxy_pass = "http://127.0.0.1:8080"    # or "https://host:port" for TLS
+#   return = 404                            # answer directly, empty body
+#   return = { status = 301, location = "https://elsewhere/" }   # redirect
+#
+#   [[domains]]
+#   name = "littlest.strangled.net"
+#   [[domains.locations]]
+#   proxy_pass = "http://127.0.0.1:4000"          # default (path = "/")
+#   [[domains.locations]]
+#   path = "/api"
+#   proxy_pass = "http://127.0.0.1:5000"
+#   [[domains.locations]]
+#   path = "/admin"
+#   return = 403
+#
+# A domain with no [[domains.locations]] at all answers 404 for every path
+# (like nginx with no `location` block).
+
+# --- X-Forwarded-Host / X-Forwarded-Port (optional, opt-in per domain) -------
+# By default both are stripped on every proxied request (so a client cannot
+# spoof them) and NOT re-added. Set `forward_host = true` to send
+# `X-Forwarded-Host` (the public domain) to the backend; set `forward_port =
+# true` to send `X-Forwarded-Port` (443, the public TLS port). Enable only if
+# your backend actually reads these headers.
+#
+#   [[domains]]
+#   name = "app.example.com"
+#   forward_host = true
+#   forward_port = true
+#   [[domains.locations]]
+#   proxy_pass = "http://127.0.0.1:8080"
+
+# --- Catch-all host (OPTIONAL: serve unmatched SNI) -------------------------
+# By default cauterp is fail-closed: a TLS ClientHello whose SNI is not listed
+# under [[domains]] (or that carries no SNI) is rejected at the handshake with
+# no certificate presented. To instead catch-all unknown hosts, add a `[default]`
+# section. When present, connections whose SNI matches no configured domain
+# (or has no SNI) are terminated with this default certificate and served by
+# the default location blocks — the proxy serves everything that reaches it
+# instead of failing closed.
+#
+# Its certificate files resolve to <certs_dir>/default/{fullchain,privkey}.pem
+# unless cert_path/key_path are set. It supports the same
+# `[[default.locations]]` blocks, forward_host/forward_port options as a
+# [[domains]] entry. Omit `[default]` entirely to keep the fail-closed
+# security model.
+#
+#   [default]
+#   # cert_path = "/etc/certs/default/fullchain.pem"
+#   # key_path  = "/etc/certs/default/privkey.pem"
+#   [[default.locations]]
+#   proxy_pass = "http://127.0.0.1:9999"
+#   [[default.locations]]
+#   path = "/api"
+#   proxy_pass = "http://127.0.0.1:5000"
+
+# --- Reserved service domain (OPTIONAL: proxy answers it itself) -------------
+# A `[service]` section reserves a domain that the proxy serves itself (built-in
+# routes — a future dashboard, /health), forwarding to NO backend. Today every
+# request to it returns a small hello-world page as a placeholder.
+#
+# `name` is the reserved hostname. It needs a certificate like any server,
+# loaded from <certs_dir>/<name>/{fullchain,privkey}.pem (or explicit
+# cert_path/key_path), and it must NOT also be listed under [[domains]] (a
+# domain is either proxied or reserved — never both).
+#
+# `reserve_default = true` ALSO reserves the no-domain / default route: any
+# request whose host matches no configured domain (the `[default]` catch-all, or
+# fail-closed if there is no `[default]`) is answered by the service page instead
+# of a backend. When true, a configured `[default]` backend is shadowed for the
+# "no domain" path.
+#
+#   [service]
+#   name = "service.local"
+#   reserve_default = false
+#   # cert_path = "/etc/certs/service.local/fullchain.pem"
+#   # key_path  = "/etc/certs/service.local/privkey.pem"
+
+# --- Upstream TLS (optional: speak https:// to a backend) ------------------
+# A backend may be spoken to over TLS instead of plain HTTP. Use an `https://`
+# URL in `proxy_pass`:
+#
+#   [[domains]]
+#   name = "app.example.com"
+#   [[domains.locations]]
+#   proxy_pass = "https://10.0.0.5:8443"
+#
+# This is independent of the frontend TLS termination, which always uses the
+# per-domain cert under certs/<domain>/. The backend is spoken to as HTTP/1.1
+# over TLS (verification on, system roots, no mTLS, no SNI override).
+
+# A fake domain for local testing. Point it at a backend you control, e.g.:
+#   python3 -m http.server 8080
+[[domains]]
+name = "example.local"
+[[domains.locations]]
+proxy_pass = "http://127.0.0.1:8080"
+
+[[domains]]
+name = "second.example.local"
+[[domains.locations]]
+proxy_pass = "http://127.0.0.1:8081"

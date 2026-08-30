@@ -1,0 +1,72 @@
+[package]
+name = "cauterp"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.96.0"
+description = "An SNI-aware, fail-closed TLS-terminating reverse proxy built on the rama framework."
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+# Core framework. `rustls` pulls in rama-tls + rama-tls-rustls (TLS termination,
+# SNI, ClientHello peeking, JA3/JA4 fingerprinting). `aws-lc` is the default
+# crypto provider for rustls. `http-full` enables rama's HTTP server + client
+# (HttpServer, EasyHttpWebClient), the TCP listener, SocketInfo, graceful shutdown.
+# `haproxy` enables PROXY-protocol parsing. `ws` enables rama-ws, which gives us
+# the `WebSocketMatcher` (detects an h1 `Upgrade: websocket` / h2 `:protocol
+# websocket` CONNECT handshake) used by the WebSocket upgrade layer — we bridge
+# the upgraded streams as a raw byte tunnel (no frame parsing), so the rest of
+# rama-ws (Message, AsyncWebSocket) isn't pulled in, but the crate feature is
+# the gate for `WebSocketMatcher`.
+rama = { version = "0.3", features = ["rustls", "aws-lc", "http-full", "haproxy", "ws"] }
+
+# Async runtime. rama is built on tokio; we need the multi-thread runtime plus
+# signal handling for graceful shutdown on SIGTERM/SIGINT.
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "net"] }
+
+# Structured logging. tracing emits the JA3/JA4/connection log lines; the
+# subscriber initializes the global collector from RUST_LOG.
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+
+# Config parsing. config.toml maps domain -> backend address.
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+
+# CLI argument parsing (derive macros, similar to serde's derive).
+clap = { version = "4", features = ["derive", "env"] }
+
+# Rotating log file appender (daily rotation for access.log and error.log).
+tracing-appender = "0.2"
+
+# Gzip compression of archived (old) log files.
+flate2 = "1.1"
+
+# Date/time for log file date suffixes and archival date comparison.
+time = { version = "0.3", features = ["formatting", "macros"] }
+
+# X.509 certificate parsing for the cert-expiry monitor. Already a transitive
+# dependency (via rama's TLS stack), so adding it here pulls nothing new.
+x509-parser = "0.18"
+
+# Lock-free Arc swap for zero-downtime SIGHUP cert hot-reload. Already a
+# transitive dependency, so this pulls nothing new.
+arc-swap = "1.7"
+
+# Struct projection for the `CountingBody` response-body wrapper (counts
+# streamed bytes for the access log). Already a transitive dependency (via
+# rama's body utilities — `TimeoutBody`, `OnDropBody`), so this adds no new
+# compilation.
+pin-project-lite = "0.2"
+
+# --- Release profile ---------------------------------------------------------
+# A network-facing daemon benefits from whole-program optimization (LTO) and a
+# single codegen unit for better inlining, plus symbol stripping for a smaller,
+# harder-to-inspect binary. We deliberately keep the default `panic = "unwind"`
+# (NOT "abort"): under adversarial input a single bad request must not take
+# down the whole proxy — an unwind lets one request fail while the daemon
+# keeps serving every other connection, and systemd's Restart=on-failure still
+# covers a real crash.
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

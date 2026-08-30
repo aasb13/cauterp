@@ -1,0 +1,25 @@
+# --- Rust build artifacts ---
+/target
+**/*.rs.bk
+*.pdb
+
+# --- Editor / IDE ---
+/.vscode
+/.idea
+*.swp
+*.swo
+*~
+.DS_Store
+
+# --- Local config override (do not commit real secrets or local overrides) ---
+# config.toml is the committed example; keep a local copy out of the tree.
+/config.local.toml
+
+# --- Certificates & private keys ---
+# The default cert layout is certs/<domain>/{fullchain,privkey}.pem; never
+# commit real certs or keys. (cert_path/key_path in config may point elsewhere on
+# disk — those are absolute paths, outside the repo, so not ignored here.)
+/certs
+*.pem
+*.key
+

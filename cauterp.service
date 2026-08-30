@@ -1,0 +1,90 @@
+[Unit]
+Description=cauterp — SNI-aware, fail-closed TLS-terminating reverse proxy
+After=network-online.target
+Wants=network-online.target
+# After this many restarts within the interval, give up and stay dead —
+# a config or permissions error won't fix itself by restarting. The operator
+# must fix the issue and `systemctl reset-failed cauterp && systemctl start
+# cauterp` to clear the rate-limit and retry.
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=exec
+User=cauterp
+Group=cauterp
+
+# Preflight: verify the log directory exists and is writable by the cauterp
+# user BEFORE starting the main binary. If it fails, the error appears in
+# `systemctl status` and `journalctl -u cauterp` immediately — no mysterious
+# exit-101 panic-loop with no logs. This catches the most common deployment
+# mistake (log dir not created or owned by root) early and loudly.
+ExecStartPre=/bin/sh -c 'test -d "$CAUTERP_LOG_DIR" && test -w "$CAUTERP_LOG_DIR" || { echo "fatal: log directory $CAUTERP_LOG_DIR does not exist or is not writable by the cauterp user; fix with: sudo install -d -o cauterp -g cauterp -m 0750 $CAUTERP_LOG_DIR" >&2; exit 1; }'
+
+ExecStart=/usr/local/bin/cauterp
+# Zero-downtime hot-reload: `systemctl reload cauterp` sends SIGHUP, which
+# re-reads config.toml + every cert+key from disk and atomically swaps the
+# in-memory routing table, domain set, and cert maps. New requests/handshakes
+# immediately see the updated config; in-flight connections keep their old
+# snapshot. This is the nginx-equivalent — use it after ANY config or cert
+# change (including Certbot renewals).
+# What CANNOT be reloaded (requires restart): listen addresses, log dir,
+# certs dir, proxy-protocol mode, log format.
+ExecReload=/bin/kill -HUP $MAINPID
+
+# Configuration is supplied via environment variables. The binary accepts the
+# same values as CLI flags; a CLI flag takes precedence over the env var, so an
+# operator can override a single value on the ExecStart= line without editing
+# the Environment= block.
+Environment=CAUTERP_CONFIG=/etc/cauterp/config.toml
+Environment=CAUTERP_CERTS_DIR=/etc/cauterp/certs
+Environment=CAUTERP_LOG_DIR=/var/log/cauterp
+Environment=CAUTERP_HTTPS_ADDR=0.0.0.0:443
+Environment=CAUTERP_HTTP_ADDR=0.0.0.0:80
+Environment=RUST_LOG=info
+# Uncomment to emit structured JSON logs (for log aggregation); default is
+# human-readable.
+# Environment=LOG_FORMAT=json
+# PROXY-protocol mode for the HTTPS listener: `off` (default, no parsing),
+# `peek` (auto-detect a PROXY header — works with or without a load
+# balancer), or `enforce` (require a PROXY header — safest when always
+# behind a TCP LB). See the README "PROXY protocol" section.
+# Environment=CAUTERP_PROXY_PROTOCOL=off
+
+# Bind ports 80/443 without running as root. Ambient capabilities are granted
+# at exec time and do NOT require setcap on the binary, so the binary can be
+# rebuilt/reinstalled without re-applying capabilities — systemctl ownership
+# stays clean across rebuilds.
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+
+# Hardening.
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadOnlyPaths=/etc/cauterp /usr/local/bin/cauterp
+ReadWritePaths=/var/log/cauterp
+
+# Restart on crash; back off so a tight failure loop doesn't hammer the system.
+Restart=on-failure
+RestartSec=5
+
+# Raise the per-process file-descriptor limit. A reverse proxy under real
+# connection load can exhaust the default 1024 (each connection = 2 FDs:
+# the client socket + the backend socket), so 65536 gives plenty of headroom.
+LimitNOFILE=65536
+
+# Clean journal identification: `journalctl -u cauterp`.
+SyslogIdentifier=cauterp
+
+# Explicitly send stdout+stderr to journald. On most modern systemd the
+# default is already `journal`, but older versions (common on Raspberry Pi
+# / Debian stable) may default to `inherit` or `/dev/null` — which means
+# stderr never reaches journald and the operator sees no logs at all. Setting
+# this explicitly guarantees cauterp's output (including panic messages and
+# our eprintln! fatal errors) is always captured by journald.
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

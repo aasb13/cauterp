@@ -1,0 +1,5 @@
+# Pin the edition so `cargo fmt` (and direct `rustfmt`) parse the crate
+# consistently. `cargo fmt` reads the edition from Cargo.toml by default; this
+# makes the intent explicit and keeps a direct `rustfmt` invocation in sync,
+# so `cargo fmt --all -- --check` is deterministic across contributors and CI.
+edition = "2024"

@@ -1,0 +1,74 @@
+# cauterp — runnable Docker Compose setup.
+#
+# Quick start:
+#   1. Generate certs (see README "Generating self-signed certs for local
+#      testing"), or point CAUTERP_CERTS_DIR at your real certs.
+#   2. Edit config.toml so its backends point at real services
+#      (e.g. host.docker.internal:8080, or another compose service name).
+#   3. docker compose up -d && docker compose logs -f
+#
+# The container listens on 8443 (TLS) and 8080 (http->https redirect)
+# internally; the host maps 443->8443 and 80->8080 below, so cauterp runs as a
+# non-root user WITHOUT extra capabilities. See the commented `x-bind-443`
+# alternative to bind 443/80 directly inside the container instead.
+
+services:
+  cauterp:
+    build: .
+    image: cauterp:latest
+    container_name: cauterp
+    restart: unless-stopped
+
+    ports:
+      - "443:8443"   # public TLS -> container 8443
+      - "80:8080"    # public http redirect -> container 8080
+
+    volumes:
+      # Config (the committed config.toml is an EXAMPLE — edit the backends
+      # to point at real services before running).
+      - ./config.toml:/etc/cauterp/config.toml:ro
+      # Per-domain certs: ./certs/<domain>/{fullchain,privkey}.pem
+      - ./certs:/etc/cauterp/certs:ro
+      # Daily-rotating access.log / error.log.
+      - cauterp-logs:/var/log/cauterp
+
+    environment:
+      # Log verbosity (e.g. info, warn, cauterp=debug, rama_http_core=debug).
+      RUST_LOG: "info"
+      # Uncomment for structured JSON logs (log aggregation):
+      # LOG_FORMAT: "json"
+
+      # PROXY-protocol mode for the HTTPS listener: off | peek | enforce.
+      CAUTERP_PROXY_PROTOCOL: "off"
+      # Per-request timeout (seconds) for a backend to return response headers.
+      CAUTERP_BACKEND_TIMEOUT_SECS: "30"
+      # Max request body size in bytes (default 10 MiB; 0 disables the limit).
+      CAUTERP_MAX_REQUEST_BODY_BYTES: "10485760"
+      # Idle timeout (seconds) for request/response *bodies*: a stalled body
+      # transfer is aborted. Lower for anti-slowloris; set 0 for long-lived
+      # streams (SSE / WebSocket with infrequent frames).
+      CAUTERP_BODY_IDLE_TIMEOUT_SECS: "60"
+
+      # To bind 443/80 directly inside the container instead of 8443/8080, set
+      # these and add `cap_add: [NET_BIND_SERVICE]` (see x-bind-443 below):
+      # CAUTERP_HTTPS_ADDR: "0.0.0.0:443"
+      # CAUTERP_HTTP_ADDR: "0.0.0.0:80"
+
+    # Give graceful shutdown time to drain in-flight connections (matches the
+    # backend timeout). cauterp is PID 1 and handles SIGTERM directly.
+    stop_grace_period: 30s
+
+volumes:
+  cauterp-logs:
+
+# ─── Alternative: bind 443/80 inside the container ──────────────────────────
+# Uncomment the block below AND the CAUTERP_HTTPS_ADDR / CAUTERP_HTTP_ADDR env
+# vars above (and remove the `ports:` mapping of 443/80 if you don't want both).
+# This binds the privileged ports inside the container, so the host can map
+# 443:443 / 80:80 and the logs/X-Forwarded-Port reflect the real public port.
+#
+#   cap_add:
+#     - NET_BIND_SERVICE
+#   ports:
+#     - "443:443"
+#     - "80:80"
