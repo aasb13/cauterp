@@ -3,7 +3,7 @@
 # Quick start:
 #   1. Generate certs (see README "Generating self-signed certs for local
 #      testing"), or point CAUTERP_CERTS_DIR at your real certs.
-#   2. Edit config.toml so its backends point at real services
+#   2. Edit config.yaml so its backends point at real services
 #      (e.g. host.docker.internal:8080, or another compose service name).
 #   3. docker compose up -d && docker compose logs -f
 #
@@ -24,9 +24,9 @@ services:
       - "80:8080"    # public http redirect -> container 8080
 
     volumes:
-      # Config (the committed config.toml is an EXAMPLE — edit the backends
+      # Config (the committed config.yaml is an EXAMPLE — edit the backends
       # to point at real services before running).
-      - ./config.toml:/etc/cauterp/config.toml:ro
+      - ./config.yaml:/etc/cauterp/config.yaml:ro
       # Per-domain certs: ./certs/<domain>/{fullchain,privkey}.pem
       - ./certs:/etc/cauterp/certs:ro
       # Daily-rotating access.log / error.log.

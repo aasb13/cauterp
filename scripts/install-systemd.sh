@@ -6,7 +6,7 @@
 #   sudo ./scripts/install-systemd.sh
 #
 # Idempotent: safe to re-run after a rebuild to pick up a new binary. The
-# operator's existing config.toml and certs are never overwritten.
+# operator's existing config.yaml and certs are never overwritten.
 set -euo pipefail
 
 # --- paths (override via environment if you need a different layout) ----------
@@ -66,15 +66,15 @@ echo "==> installing binary to $BIN_DST"
 install -m 0755 "$BIN_SRC" "$BIN_DST"
 
 # --- config (only if absent; never overwrite an operator's config) ------------
-if [ ! -f "$CONFIG_DIR/config.toml" ]; then
-  if [ -f config.toml ]; then
-    echo "==> seeding $CONFIG_DIR/config.toml from the repo example"
-    install -m 0644 config.toml "$CONFIG_DIR/config.toml"
+if [ ! -f "$CONFIG_DIR/config.yaml" ]; then
+  if [ -f config.yaml ]; then
+    echo "==> seeding $CONFIG_DIR/config.yaml from the repo example"
+    install -m 0644 config.yaml "$CONFIG_DIR/config.yaml"
   else
-    echo "==> no config.toml found to seed; the service will write a default on first start"
+    echo "==> no config.yaml found to seed; the service will write a default on first start"
   fi
 else
-  echo "==> config already present at $CONFIG_DIR/config.toml (left untouched)"
+  echo "==> config already present at $CONFIG_DIR/config.yaml (left untouched)"
 fi
 
 # --- unit ---------------------------------------------------------------------
@@ -94,11 +94,11 @@ Installed. Next steps:
      chown root:$SERVICE_USER $CERTS_DIR/<domain>/*.pem
      chmod 0640 $CERTS_DIR/<domain>/*.pem
 
-   Or point cert_path/key_path in $CONFIG_DIR/config.toml at Certbot's layout
+   Or point cert_path/key_path in $CONFIG_DIR/config.yaml at Certbot's layout
    (/etc/letsencrypt/live/<domain>/) and grant the cauterp user read access:
      setfacl -R -m u:$SERVICE_USER:rX /etc/letsencrypt/live /etc/letsencrypt/archive
 
-2. Edit $CONFIG_DIR/config.toml to define your domains/backends.
+2. Edit $CONFIG_DIR/config.yaml to define your domains/backends.
 
 3. Enable and start the service:
      systemctl enable --now cauterp

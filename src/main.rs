@@ -63,14 +63,14 @@ use serde::Deserialize;
 // Config
 // ---------------------------------------------------------------------------
 
-/// One `[[domains]]` entry in `config.toml`.
+/// One entry in the top-level `domains` list of `config.yaml`.
 #[derive(Debug, Clone, Deserialize)]
 pub struct DomainConfig {
     /// The SNI hostname / HTTP `Host` this entry serves.
     pub name: String,
     /// nginx-style `location` blocks: each matches a URL path prefix and
-    /// either proxies (`proxy_pass = "http://..."` / `"https://..."`) or
-    /// answers directly (`return = 404` / a redirect). Longest matching prefix
+    /// either proxies (`proxy_pass: "http://..."` / `"https://..."`) or
+    /// answers directly (`return: 404` / a redirect). Longest matching prefix
     /// wins; a path that matches no location gets a 404 (like nginx). The
     /// `proxy_pass` URL scheme selects plain HTTP vs TLS, and the port is part
     /// of the URL. See [`crate::proxy::Location`].
@@ -98,7 +98,7 @@ pub struct DomainConfig {
     pub forward_port: bool,
 }
 
-/// The optional `[default]` section in `config.toml`: a catch-all host.
+/// The optional `default` section of `config.yaml`: a catch-all host.
 ///
 /// When present, TLS connections whose SNI does not match any configured
 /// domain (or that carry no SNI at all) are *terminated* with this default
@@ -107,16 +107,16 @@ pub struct DomainConfig {
 /// unchanged — unknown/missing SNI is failed closed (the default security
 /// model; see `README.md`). The catch-all is therefore strictly opt-in.
 ///
-/// The default host mirrors a `[[domains]]` entry except that it has no `name`
+/// The default host mirrors a `domains` entry except that it has no `name`
 /// (any unmatched hostname maps to it) and its certificate files resolve to
 /// `<certs_dir>/default/{fullchain,privkey}.pem` when `cert_path`/`key_path`
-/// are omitted. It supports the same `[[domains.locations]]` blocks and
+/// are omitted. It supports the same `locations` blocks and
 /// `forward_host` / `forward_port` options.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct DefaultConfig {
     /// nginx-style `location` blocks for the catch-all host. Same semantics as
-    /// [`DomainConfig::locations`]. A `[default]` with no locations answers 404
-    /// for every unmatched-host request.
+    /// [`DomainConfig::locations`]. A `default` section with no locations
+    /// answers 404 for every unmatched-host request.
     #[serde(default)]
     pub locations: Vec<crate::proxy::Location>,
     /// Optional explicit path to the default certificate fullchain PEM. If
@@ -137,7 +137,7 @@ pub struct DefaultConfig {
     pub forward_port: bool,
 }
 
-/// The optional `[service]` section in `config.toml`: a reserved domain the
+/// The optional `service` section of `config.yaml`: a reserved domain the
 /// proxy answers *itself*, instead of forwarding to a backend.
 ///
 /// The reserved domain is where value-added proxy routes live — a dashboard,
@@ -153,21 +153,21 @@ pub struct DefaultConfig {
 /// section as a whole must reserve *something*.
 ///
 /// `reserve_default` makes the no-domain default route reserved too: any
-/// request whose host matches no configured domain (the `[default]` catch-all,
-/// or fail-closed if no `[default]` is set) is answered by the proxy with the
-/// hello world instead. When `true`, a configured `[default]` backend is
+/// request whose host matches no configured domain (the `default` catch-all,
+/// or fail-closed if no `default` is set) is answered by the proxy with the
+/// hello world instead. When `true`, a configured `default` backend is
 /// effectively shadowed for the "no domain" path.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct ServiceConfig {
     /// The reserved hostname the proxy serves itself (e.g. `dashboard.example.com`).
-    /// Must not also be listed under `[[domains]]` (a domain is either proxied
+    /// Must not also be listed under `domains` (a domain is either proxied
     /// or reserved, never both). Optional — but then `reserve_default` must be
     /// set, otherwise the section reserves nothing.
     #[serde(default)]
     pub name: Option<String>,
     /// Also reserve the no-domain/default route. False (the default) preserves
-    /// existing behaviour: unmatched hosts go to the `[default]` backend, or
-    /// fail closed when there is no `[default]`.
+    /// existing behaviour: unmatched hosts go to the `default` backend, or
+    /// fail closed when there is no `default`.
     #[serde(default)]
     pub reserve_default: bool,
     /// Optional explicit path to the reserved domain's fullchain PEM. If
@@ -182,12 +182,12 @@ pub struct ServiceConfig {
     pub key_path: Option<String>,
 }
 
-/// The full `config.toml`.
+/// The full `config.yaml`.
 #[derive(Debug, Deserialize)]
 struct Config {
-    /// The configured domains. Optional in TOML so a config with only a
-    /// `[default]` catch-all (a pure catch-all proxy) is valid; the empty
-    /// case is rejected in `Config::from_str` unless a `[default]` is present.
+    /// The configured domains. Optional in the file so a config with only a
+    /// `default` catch-all (a pure catch-all proxy) is valid; the empty
+    /// case is rejected in `Config::from_str` unless a `default` is present.
     #[serde(default)]
     domains: Vec<DomainConfig>,
     /// Optional catch-all host. Absent = fail-closed (unknown/missing SNI is
@@ -200,10 +200,11 @@ struct Config {
     service: Option<ServiceConfig>,
 }
 
-/// Resolve a domain's (or `[default]`'s) raw [`proxy::Location`] list into the
-/// sorted, validated [`proxy::RouteConfig`] form: normalize each location's
-/// path, resolve its `proxy_pass`/`return` action, sort longest-path-first,
-/// and reject duplicate paths. Shared by the startup load and SIGHUP reload.
+/// Resolve a domain's (or the `default` section's) raw [`proxy::Location`]
+/// list into the sorted, validated [`proxy::RouteConfig`] form: normalize each
+/// location's path, resolve its `proxy_pass`/`return` action, sort
+/// longest-path-first, and reject duplicate paths. Shared by the startup load
+/// and SIGHUP reload.
 fn build_route_config(
     locations: &[proxy::Location],
     forward_host: bool,
@@ -223,8 +224,8 @@ fn build_route_config(
     for l in &resolved {
         if !seen.insert(l.path.clone()) {
             return Err(format!(
-                "duplicate location path \"{}\" in {owner}: each [[{owner}.locations]] path \
-                 must be unique",
+                "duplicate location path \"{}\" in {owner}: each location path \
+                 must be unique within a host",
                 l.path
             )
             .into());
@@ -263,8 +264,8 @@ fn build_domain_names(config: &Config) -> HashSet<String> {
     names
 }
 
-/// Build the optional `[default]` catch-all's routing config from a parsed
-/// config. Returns `None` when no `[default]` section is configured (the
+/// Build the optional `default` catch-all's routing config from a parsed
+/// config. Returns `None` when no `default` section is configured (the
 /// default, fail-closed behaviour). Shared by startup and the SIGHUP
 /// hot-reload path.
 fn build_default_route_config(config: &Config) -> Result<Option<proxy::RouteConfig>, BoxError> {
@@ -273,7 +274,7 @@ fn build_default_route_config(config: &Config) -> Result<Option<proxy::RouteConf
             &default.locations,
             default.forward_host,
             default.forward_port,
-            "[default]",
+            "the default section",
         )?)),
         None => Ok(None),
     }
@@ -286,74 +287,76 @@ impl Config {
         Self::from_str(&text)
     }
 
-    /// Parse a config from a TOML string, then validate and normalize it.
+    /// Parse a config from a YAML string, then validate and normalize it.
     /// Extracted from [`load`] so the parse/validate/normalize pipeline is
     /// testable without touching the filesystem (see the `#[cfg(test)]`
     /// module at the bottom of this file).
     ///
     /// Steps:
-    ///   - reject a config with neither domains nor a `[default]` catch-all
+    ///   - reject a config with neither domains nor a `default` catch-all
     ///     (startup must fail loudly, not serve nothing);
     ///   - normalize each domain name to canonical lowercase, stripping any
     ///     trailing FQDN dot — done once here so the cert store's SNI lookup,
     ///     the backends map, the fingerprint logger, and the proxy's Host/SNI
     ///     comparison all share one canonical key (RFC 1035 §3.1, RFC 6066 §3);
-    ///   - validate + resolve every `[[domains.locations]]` and
-    ///     `[[default.locations]]` block (normalize the `path`, parse each
+    ///   - validate + resolve the `locations` of every domain and of the
+    ///     `default` section (normalize the `path`, parse each
     ///     `proxy_pass` URL / `return`, reject duplicate paths) so a bad
     ///     location fails config load — including `--validate`.
     fn from_str(text: &str) -> Result<Self, BoxError> {
-        let mut cfg: Config = toml::from_str(text).context("parse config.toml")?;
+        let mut cfg: Config = serde_norway::from_str(text).context("parse config.yaml")?;
         // Refuse to serve nothing. A config must define at least one proxied domain,
-        // OR (solely) a `[default]` catch-all, OR a reserved `[service]` domain —
+        // OR (solely) a `default` catch-all, OR a reserved `service` domain —
         // otherwise startup would bind the ports but route (and TLS-terminate)
         // nothing.
         if cfg.domains.is_empty()
             && cfg.default.is_none()
-            && cfg.service.as_ref().and_then(|s| s.name.as_deref()).is_none()
+            && cfg
+                .service
+                .as_ref()
+                .and_then(|s| s.name.as_deref())
+                .is_none()
         {
             return Err(
-                "config.toml defines no domains, no [default] catch-all, and no [service] name"
-                    .into(),
+                "config.yaml defines no domains, no default catch-all, and no service name".into(),
             );
         }
         for d in &mut cfg.domains {
             d.name = normalize_domain_name(&d.name);
         }
 
-        // Normalize + validate the optional `[service]` reserved name.
+        // Normalize + validate the optional `service` reserved name.
         if let Some(service) = &mut cfg.service {
             if let Some(name) = &mut service.name {
                 *name = normalize_domain_name(name);
                 if name.is_empty() {
-                    return Err("[service] name must be a non-empty hostname".into());
+                    return Err("service name must be a non-empty hostname".into());
                 }
             }
             // The section must reserve *something*.
             if service.name.is_none() && !service.reserve_default {
                 return Err(
-                    "[service] reserves nothing: set `name`, `reserve_default`, or both".into(),
+                    "service reserves nothing: set `name`, `reserve_default`, or both".into(),
                 );
             }
             // cert_path/key_path only make sense when there is a name to serve.
-            if service.name.is_none()
-                && (service.cert_path.is_some() || service.key_path.is_some())
+            if service.name.is_none() && (service.cert_path.is_some() || service.key_path.is_some())
             {
-                return Err("[service] cert_path/key_path require a `name` to serve".into());
+                return Err("service cert_path/key_path require a `name` to serve".into());
             }
             // A domain is either proxied or reserved — never both.
             if let Some(svc_name) = service.name.as_deref() {
                 if cfg.domains.iter().any(|d| d.name == svc_name) {
                     return Err(format!(
                         "service domain {svc_name:?} is also configured as a proxied \
-                         [[domains]] entry: a domain cannot be both proxied and reserved"
+                         domain: a domain cannot be both proxied and reserved"
                     )
                     .into());
                 }
             }
         }
 
-        // Reject duplicate domain names. Two `[[domains]]` entries with the
+        // Reject duplicate domain names. Two `domains` entries with the
         // same name would silently last-wins in the backends HashMap, masking
         // a config mistake. Fail loudly instead. (Checked after normalization
         // so e.g. `Example.COM` and `example.com.` are caught as the same
@@ -362,7 +365,7 @@ impl Config {
         for d in &cfg.domains {
             if !seen_domains.insert(d.name.clone()) {
                 return Err(format!(
-                    "duplicate domain entry for \"{}\": each [[domains]] name must be unique",
+                    "duplicate domain entry for \"{}\": each domain name must be unique",
                     d.name
                 )
                 .into());
@@ -381,7 +384,7 @@ impl Config {
                 &default.locations,
                 default.forward_host,
                 default.forward_port,
-                "[default]",
+                "the default section",
             )?;
         }
         Ok(cfg)
@@ -420,12 +423,12 @@ pub(crate) fn normalize_domain_name(name: &str) -> String {
 /// Normalize a location `path`: it must start with `/`; a single trailing
 /// `/` (on anything other than the root `/`) is stripped so `/api/` and `/api`
 /// are equivalent. The root `/` is kept as-is (it matches every path). Returns
-/// an error for a prefix that is empty or does not start with `/`.
-fn normalize_path_prefix(prefix: &str, domain: &str) -> Result<String, BoxError> {
+/// an error for a prefix that is empty or does not start with `/`. `owner` is
+/// the domain name (or `"the default section"`) the location belongs to, used
+/// only to name it in error messages.
+fn normalize_path_prefix(prefix: &str, owner: &str) -> Result<String, BoxError> {
     if !prefix.starts_with('/') {
-        return Err(
-            format!("domain {domain}: location path {prefix:?} must start with '/'").into(),
-        );
+        return Err(format!("location path {prefix:?} in {owner}: must start with '/'").into());
     }
     let p = if prefix.len() > 1 {
         prefix.strip_suffix('/').unwrap_or(prefix)
@@ -477,7 +480,7 @@ struct Cli {
         short,
         long,
         env = "CAUTERP_CONFIG",
-        default_value = "/etc/cauterp/config.toml"
+        default_value = "/etc/cauterp/config.yaml"
     )]
     config: PathBuf,
 
@@ -508,7 +511,11 @@ struct Cli {
     /// unknown command`. The socket is the foundation for a future admin API
     /// and is never exposed over the network. Set to the empty string to
     /// disable the control socket entirely.
-    #[arg(long, env = "CAUTERP_CONTROL_SOCKET", default_value = "/run/cauterp/control.sock")]
+    #[arg(
+        long,
+        env = "CAUTERP_CONTROL_SOCKET",
+        default_value = "/run/cauterp/control.sock"
+    )]
     control_socket: String,
 
     /// PROXY-protocol mode for the HTTPS listener (how to read the real client
@@ -573,11 +580,11 @@ struct Cli {
 /// path. Contains a single example domain so the binary can start without manual
 /// setup (the domain's cert must still be provided before it will serve).
 const DEFAULT_CONFIG: &str = "\
-# cauterp configuration file.
+# cauterp configuration file (YAML).
 #
-# Each [[domains]] entry maps a domain (the TLS SNI hostname, and the HTTP
-# Host header) to one or more nginx-style `location` blocks that decide where
-# matching requests are forwarded (or answered directly).
+# `domains` maps each domain (the TLS SNI hostname, and the HTTP Host header)
+# to one or more nginx-style `locations` blocks that decide where matching
+# requests are forwarded (or answered directly).
 #
 # Certificate files for each domain are loaded, at startup, from:
 #   <certs_dir>/<domain>/fullchain.pem
@@ -587,84 +594,80 @@ const DEFAULT_CONFIG: &str = "\
 # no SNI at all), the TLS handshake is failed closed: no certificate is
 # presented and no domain is leaked back to the scanner. (This is the default,
 # fail-closed security model. To instead catch-all unknown hosts, add a
-# `[default]` section — see below.)
+# `default` section — see below.)
 #
-# Each entry may optionally specify explicit cert/key paths:
+# Each domain may optionally specify explicit cert/key paths:
 #
-#   [[domains]]
-#   name = \"example.com\"
-#   cert_path = \"/etc/letsencrypt/live/example.com/fullchain.pem\"
-#   key_path  = \"/etc/letsencrypt/live/example.com/privkey.pem\"
-#   [[domains.locations]]
-#   proxy_pass = \"http://127.0.0.1:8080\"
+#   domains:
+#     - name: example.com
+#       cert_path: /etc/letsencrypt/live/example.com/fullchain.pem
+#       key_path: /etc/letsencrypt/live/example.com/privkey.pem
+#       locations:
+#         - proxy_pass: \"http://127.0.0.1:8080\"
 #
 # --- Location blocks (nginx-style) ----------------------------------------
-# A `[[domains.locations]]` block matches a URL path prefix and either proxies
-# or answers directly. `path` defaults to `/` (match every path) when omitted.
-# Longest matching prefix wins; a path that matches no location gets a 404.
-# Segment-boundary match: `/api` matches `/api` and `/api/...` but not
+# Each entry under a domain's `locations` matches a URL path prefix and either
+# proxies or answers directly. `path` defaults to `/` (match every path) when
+# omitted. Longest matching prefix wins; a path that matches no location gets a
+# 404. Segment-boundary match: `/api` matches `/api` and `/api/...` but not
 # `/api-v2`. The request path is forwarded to the backend unmodified.
 #
-#   proxy_pass = \"http://127.0.0.1:8080\"    # or \"https://host:port\" for TLS
-#   return = 404                            # answer directly, empty body
-#   return = { status = 301, location = \"https://elsewhere/\" }   # redirect
+#     - proxy_pass: \"http://127.0.0.1:8080\"   # or \"https://host:port\" for TLS
+#     - return: 404                           # answer directly, empty body
+#     - return: { status: 301, location: \"https://elsewhere/\" }   # redirect
 #
-#   [[domains]]
-#   name = \"app.example.com\"
-#   [[domains.locations]]
-#   proxy_pass = \"http://127.0.0.1:4000\"
-#   [[domains.locations]]
-#   path = \"/api\"
-#   proxy_pass = \"http://127.0.0.1:5000\"
-#   [[domains.locations]]
-#   path = \"/admin\"
-#   return = 403
+#   domains:
+#     - name: app.example.com
+#       locations:
+#         - proxy_pass: \"http://127.0.0.1:4000\"
+#         - path: /api
+#           proxy_pass: \"http://127.0.0.1:5000\"
+#         - path: /admin
+#           return: 403
 #
 # forward_host / forward_port (optional, per domain, default false): when true,
 # send X-Forwarded-Host (the public domain) / X-Forwarded-Port (443) to the
 # backend. Both are stripped otherwise.
 #
-#   [[domains]]
-#   name = \"app.example.com\"
-#   forward_host = true
-#   forward_port = true
-#   [[domains.locations]]
-#   proxy_pass = \"http://127.0.0.1:8080\"
+#   domains:
+#     - name: app.example.com
+#       forward_host: true
+#       forward_port: true
+#       locations:
+#         - proxy_pass: \"http://127.0.0.1:8080\"
 #
-# Catch-all host (OPTIONAL): a `[default]` section turns the proxy into a
+# Catch-all host (OPTIONAL): a `default` section turns the proxy into a
 # catch-all. TLS connections whose SNI matches no configured domain (or that
 # carry no SNI) are terminated with this default certificate and served by the
-# default location blocks, instead of failing closed. Omit `[default]` entirely
-# to keep the fail-closed security model. Its certificate files resolve to
+# default locations, instead of failing closed. Omit `default` entirely to keep
+# the fail-closed security model. Its certificate files resolve to
 # <certs_dir>/default/{fullchain,privkey}.pem unless cert_path/key_path are
-# set. Supports the same `[[default.locations]]` blocks as a domain.
+# set. Supports the same `locations` blocks as a domain.
 #
-#   [default]
-#   # cert_path = \"/path/to/default/fullchain.pem\"
-#   # key_path  = \"/path/to/default/privkey.pem\"
-#   [[default.locations]]
-#   proxy_pass = \"http://127.0.0.1:9999\"
+#   default:
+#     # cert_path: /path/to/default/fullchain.pem
+#     # key_path: /path/to/default/privkey.pem
+#     locations:
+#       - proxy_pass: \"http://127.0.0.1:9999\"
 #
-# Reserved service domain (OPTIONAL): a `[service]` section reserves a domain
-# the proxy answers ITSELF (built-in content) instead of forwarding to a
-# backend. This is where a dashboard / /health routes will live; today it
-# serves a hello-world page. `name` needs a certificate under
-# <certs_dir>/<name>/ (or explicit cert_path/key_path) and must NOT also be a
-# [[domains]] entry. `reserve_default = true` also reserves the no-domain
-# default route (unmatched hosts get the service page instead of the next-hop
-# or 444).
+# Reserved service domain (OPTIONAL): a `service` section reserves a domain the
+# proxy answers ITSELF (built-in content) instead of forwarding to a backend.
+# This is where a dashboard / /health routes will live; today it serves a
+# hello-world page. `name` needs a certificate under <certs_dir>/<name>/ (or
+# explicit cert_path/key_path) and must NOT also be listed under `domains`.
+# `reserve_default: true` also reserves the no-domain default route (unmatched
+# hosts get the service page instead of the next-hop or 444).
 #
-#   [service]
-#   name = \"service.local\"
-#   reserve_default = false
-#   # cert_path = \"/path/to/service/fullchain.pem\"
-#   # key_path  = \"/path/to/service/privkey.pem\"
+#   service:
+#     name: service.local
+#     reserve_default: false
+#     # cert_path: /path/to/service/fullchain.pem
+#     # key_path: /path/to/service/privkey.pem
 
-
-[[domains]]
-name = \"example.local\"
-[[domains.locations]]
-proxy_pass = \"http://127.0.0.1:8080\"
+domains:
+  - name: example.local
+    locations:
+      - proxy_pass: \"http://127.0.0.1:8080\"
 ";
 
 /// Pre-bind check: try to bind a `std::net::TcpListener` and immediately drop
@@ -839,11 +842,11 @@ async fn main() -> Result<(), BoxError> {
     let backends: HashMap<String, proxy::RouteConfig> =
         build_backend_map(&config).context("build routing config")?;
     let backends = Arc::new(ArcSwap::from_pointee(backends));
-    // The optional `[default]` catch-all routing config (`None` = fail-closed).
+    // The optional `default` catch-all routing config (`None` = fail-closed).
     let default_route = Arc::new(ArcSwap::from_pointee(
-        build_default_route_config(&config).context("build [default] routing config")?,
+        build_default_route_config(&config).context("build default routing config")?,
     ));
-    // The optional `[service]` reserved-domain config (`None` = no reserved routes).
+    // The optional `service` reserved-domain config (`None` = no reserved routes).
     let service = Arc::new(ArcSwap::from_pointee(config.service.clone()));
     let domain_names = Arc::new(ArcSwap::from_pointee(domain_names));
 
@@ -867,7 +870,7 @@ async fn main() -> Result<(), BoxError> {
     // operator sees the cert state in the startup logs. The renewal-detection
     // half is a no-op here (disk cert == loaded cert, just read).
     tls::check_cert_expiry(&config.domains, &cli.certs_dir, &loaded_expiry, true);
-    // Also check the `[default]` catch-all cert's status at startup.
+    // Also check the `default` catch-all cert's status at startup.
     if let Some((path, not_after)) = cert_store.default_expiry.load().as_ref() {
         tls::check_default_cert_expiry(path, not_after, true);
     }
@@ -886,7 +889,7 @@ async fn main() -> Result<(), BoxError> {
     // Clone the data the periodic monitor and SIGHUP handler need before
     // `config` / `cli` get consumed by the server spawn closures below.
     let monitor_certs_dir = cli.certs_dir.clone();
-    // The SIGHUP handler re-reads config.toml, so it needs the config path
+    // The SIGHUP handler re-reads config.yaml, so it needs the config path
     // and certs_dir (for resolving cert paths). It does NOT need the parsed
     // config itself — it re-parses from disk on each SIGHUP.
     let reload_config_path = cli.config.clone();
@@ -989,7 +992,7 @@ async fn main() -> Result<(), BoxError> {
     // runtime drops at shutdown. It only logs WARN/ERROR (no healthy-cert INFO
     // noise every 24h); the startup check above already logged the initial state.
     // --- SIGHUP: zero-downtime hot-reload (config + certs) -----------------------
-    // On SIGHUP (or `systemctl reload cauterp`), re-read config.toml, rebuild
+    // On SIGHUP (or `systemctl reload cauterp`), re-read config.yaml, rebuild
     // the backend routing table + domain-name set + certificates, and swap all
     // three via ArcSwap. New requests/handshakes immediately see the updated
     // config; in-flight requests/connections keep their old snapshot — zero
@@ -1016,7 +1019,7 @@ async fn main() -> Result<(), BoxError> {
             }
             tracing::info!("SIGHUP received; reloading config and certificates");
 
-            // 1. Re-read + parse + validate config.toml (strict: file must
+            // 1. Re-read + parse + validate config.yaml (strict: file must
             //    exist, no auto-create — we're already running, so it existed
             //    at startup).
             let new_config = match Config::load(&reload_config_path) {
@@ -1031,7 +1034,7 @@ async fn main() -> Result<(), BoxError> {
             };
 
             // 2. Build new backend map + domain-name set + the optional
-            //    `[default]` catch-all routing config from the new config. These
+            //    `default` catch-all routing config from the new config. These
             //    resolve + validate the new locations; a bad location aborts the
             //    reload (all-or-nothing) so the old config stays in effect.
             let new_backends = match build_backend_map(&new_config) {
@@ -1050,14 +1053,14 @@ async fn main() -> Result<(), BoxError> {
                 Err(e) => {
                     tracing::error!(
                         error = %e,
-                        "[default] routing config reload failed; continuing with previous config and certificates",
+                        "default routing config reload failed; continuing with previous config and certificates",
                     );
                     continue;
                 }
             };
 
             // 3. Build new cert maps from the new config's domain list, plus the
-            //    optional `[default]` catch-all cert. This re-reads every
+            //    optional `default` catch-all cert. This re-reads every
             //    cert+key from disk. If any cert fails to load, abort the
             //    entire reload (all-or-nothing).
             let (new_cert_configs, new_loaded_expiry) = match tls::build_cert_maps(
@@ -1160,7 +1163,7 @@ async fn main() -> Result<(), BoxError> {
                 })
                 .collect();
             tls::check_cert_expiry(&domains, &monitor_certs_dir, &loaded_expiry, false);
-            // Also check the `[default]` catch-all cert (reads a fresh snapshot
+            // Also check the `default` catch-all cert (reads a fresh snapshot
             // of its loaded path + not-after, so it sees post-reload state).
             if let Some((path, not_after)) = cert_store_for_monitor.default_expiry.load().as_ref() {
                 tls::check_default_cert_expiry(path, not_after, false);
@@ -1441,7 +1444,10 @@ mod tests {
 
     #[test]
     fn redirect_location_handles_ipv6_host() {
-        assert_eq!(https_redirect_location("[::1]:8080", "/", ""), "https://[::1]/");
+        assert_eq!(
+            https_redirect_location("[::1]:8080", "/", ""),
+            "https://[::1]/"
+        );
     }
 
     // --- normalize_domain_name ----------------------------------------------
@@ -1502,17 +1508,27 @@ mod tests {
     // `Config::from_str` and `build_route_config` (normalization, sorting,
     // duplicate detection, owner-named error messages).
 
-    /// A domain that proxies every path (a single `[[domains.locations]]` with
-    /// `path = "/"` -- the common, minimal case) parses and resolves.
+    /// The embedded default config is written to disk on a fresh install, so a
+    /// syntax or schema error in it would break every zero-setup start. Parse it
+    /// through the full pipeline (parse + normalize + resolve locations).
+    #[test]
+    fn default_config_parses() {
+        let cfg = Config::from_str(DEFAULT_CONFIG).expect("DEFAULT_CONFIG must parse");
+        assert_eq!(cfg.domains.len(), 1);
+        assert_eq!(cfg.domains[0].name, "example.local");
+    }
+
+    /// A domain that proxies every path (a single `locations` entry with
+    /// `path: /` -- the common, minimal case) parses and resolves.
     #[test]
     fn config_from_str_minimal_proxy_domain() {
-        let toml = r#"
-[[domains]]
-name = "example.local"
-[[domains.locations]]
-proxy_pass = "http://127.0.0.1:8080"
+        let yaml = r#"
+domains:
+  - name: example.local
+    locations:
+      - proxy_pass: "http://127.0.0.1:8080"
 "#;
-        let cfg = Config::from_str(toml).unwrap();
+        let cfg = Config::from_str(yaml).unwrap();
         assert_eq!(cfg.domains.len(), 1);
         assert_eq!(cfg.domains[0].name, "example.local");
         assert_eq!(cfg.domains[0].locations.len(), 1);
@@ -1526,32 +1542,31 @@ proxy_pass = "http://127.0.0.1:8080"
         assert!(!cfg.domains[0].forward_port);
     }
 
-    /// A domain with no `[[domains.locations]]` is valid: it answers 404 for
+    /// A domain with no `locations` is valid: it answers 404 for
     /// every path (like nginx with no `location`).
     #[test]
     fn config_from_str_domain_with_no_locations_is_404_for_everything() {
-        let toml = r#"
-[[domains]]
-name = "example.local"
+        let yaml = r#"
+domains:
+  - name: example.local
 "#;
-        let cfg = Config::from_str(toml).unwrap();
+        let cfg = Config::from_str(yaml).unwrap();
         assert_eq!(cfg.domains.len(), 1);
         assert!(cfg.domains[0].locations.is_empty());
     }
 
     #[test]
     fn config_from_str_normalizes_domain_and_sorts_locations() {
-        let toml = r#"
-[[domains]]
-name = "Example.COM"
-[[domains.locations]]
-path = "/api/"
-proxy_pass = "http://127.0.0.1:5000"
-[[domains.locations]]
-path = "/admin"
-proxy_pass = "http://127.0.0.1:6000"
+        let yaml = r#"
+domains:
+  - name: Example.COM
+    locations:
+      - path: /api/
+        proxy_pass: "http://127.0.0.1:5000"
+      - path: /admin
+        proxy_pass: "http://127.0.0.1:6000"
 "#;
-        let cfg = Config::from_str(toml).unwrap();
+        let cfg = Config::from_str(yaml).unwrap();
         assert_eq!(cfg.domains[0].name, "example.com");
         assert_eq!(cfg.domains[0].locations.len(), 2);
         assert_eq!(cfg.domains[0].locations[0].path, "/api/");
@@ -1572,27 +1587,27 @@ proxy_pass = "http://127.0.0.1:6000"
     /// proxies every path.
     #[test]
     fn config_from_str_location_path_defaults_to_root() {
-        let toml = r#"
-[[domains]]
-name = "example.local"
-[[domains.locations]]
-proxy_pass = "http://127.0.0.1:8080"
+        let yaml = r#"
+domains:
+  - name: example.local
+    locations:
+      - proxy_pass: "http://127.0.0.1:8080"
 "#;
-        let cfg = Config::from_str(toml).unwrap();
+        let cfg = Config::from_str(yaml).unwrap();
         assert_eq!(cfg.domains[0].locations[0].path, "/");
     }
 
     /// `proxy_pass` scheme selects plain HTTP vs TLS: `https://` resolves to
-    /// an `Action::Proxy` with `https = true`.
+    /// an `Action::Proxy` with `https: true`.
     #[test]
     fn config_from_str_https_proxy_pass_resolves_to_tls_action() {
-        let toml = r#"
-[[domains]]
-name = "example.local"
-[[domains.locations]]
-proxy_pass = "https://10.0.0.5:8443"
+        let yaml = r#"
+domains:
+  - name: example.local
+    locations:
+      - proxy_pass: "https://10.0.0.5:8443"
 "#;
-        let cfg = Config::from_str(toml).unwrap();
+        let cfg = Config::from_str(yaml).unwrap();
         let rc = build_route_config(
             &cfg.domains[0].locations,
             cfg.domains[0].forward_host,
@@ -1609,16 +1624,16 @@ proxy_pass = "https://10.0.0.5:8443"
         }
     }
 
-    /// `return = 404` resolves to an `Action::Return` with no Location header.
+    /// `return: 404` resolves to an `Action::Return` with no Location header.
     #[test]
     fn config_from_str_return_status_resolves() {
-        let toml = r#"
-[[domains]]
-name = "example.local"
-[[domains.locations]]
-return = 404
+        let yaml = r#"
+domains:
+  - name: example.local
+    locations:
+      - return: 404
 "#;
-        let cfg = Config::from_str(toml).unwrap();
+        let cfg = Config::from_str(yaml).unwrap();
         let rc = build_route_config(
             &cfg.domains[0].locations,
             cfg.domains[0].forward_host,
@@ -1635,16 +1650,16 @@ return = 404
         }
     }
 
-    /// `return = { status = 301, location = "..." }` resolves to a redirect.
+    /// `return: { status: 301, location: "..." }` resolves to a redirect.
     #[test]
     fn config_from_str_return_redirect_resolves() {
-        let toml = r#"
-[[domains]]
-name = "example.local"
-[[domains.locations]]
-return = { status = 301, location = "https://elsewhere/" }
+        let yaml = r#"
+domains:
+  - name: example.local
+    locations:
+      - return: { status: 301, location: "https://elsewhere/" }
 "#;
-        let cfg = Config::from_str(toml).unwrap();
+        let cfg = Config::from_str(yaml).unwrap();
         let rc = build_route_config(
             &cfg.domains[0].locations,
             cfg.domains[0].forward_host,
@@ -1663,57 +1678,58 @@ return = { status = 301, location = "https://elsewhere/" }
 
     #[test]
     fn config_from_str_forward_defaults_false() {
-        let toml = r#"
-[[domains]]
-name = "example.local"
-[[domains.locations]]
-proxy_pass = "http://127.0.0.1:8080"
+        let yaml = r#"
+domains:
+  - name: example.local
+    locations:
+      - proxy_pass: "http://127.0.0.1:8080"
 "#;
-        let cfg = Config::from_str(toml).unwrap();
+        let cfg = Config::from_str(yaml).unwrap();
         assert!(!cfg.domains[0].forward_host);
         assert!(!cfg.domains[0].forward_port);
     }
 
     #[test]
     fn config_from_str_forward_opts_in() {
-        let toml = r#"
-[[domains]]
-name = "example.local"
-forward_host = true
-forward_port = true
-[[domains.locations]]
-proxy_pass = "http://127.0.0.1:8080"
+        let yaml = r#"
+domains:
+  - name: example.local
+    forward_host: true
+    forward_port: true
+    locations:
+      - proxy_pass: "http://127.0.0.1:8080"
 "#;
-        let cfg = Config::from_str(toml).unwrap();
+        let cfg = Config::from_str(yaml).unwrap();
         assert!(cfg.domains[0].forward_host);
         assert!(cfg.domains[0].forward_port);
     }
 
-    // --- [default] catch-all ------------------------------------------------
+    // --- `default` catch-all ------------------------------------------------
 
     #[test]
     fn config_from_str_parses_default_section() {
-        let toml = r#"
-[[domains]]
-name = "example.local"
-[[domains.locations]]
-proxy_pass = "http://127.0.0.1:8080"
+        let yaml = r#"
+domains:
+  - name: example.local
+    locations:
+      - proxy_pass: "http://127.0.0.1:8080"
 
-[default]
-forward_host = true
-[[default.locations]]
-path = "/api/"
-proxy_pass = "http://127.0.0.1:5000"
-[[default.locations]]
-path = "/admin"
-proxy_pass = "http://127.0.0.1:6000"
+default:
+  forward_host: true
+  locations:
+    - path: /api/
+      proxy_pass: "http://127.0.0.1:5000"
+    - path: /admin
+      proxy_pass: "http://127.0.0.1:6000"
 "#;
-        let cfg = Config::from_str(toml).unwrap();
+        let cfg = Config::from_str(yaml).unwrap();
         let default = cfg.default.as_ref().expect("default present");
         assert!(default.forward_host);
         assert!(!default.forward_port);
         assert_eq!(default.locations.len(), 2);
-        let rc = build_default_route_config(&cfg).expect("default route").unwrap();
+        let rc = build_default_route_config(&cfg)
+            .expect("default route")
+            .unwrap();
         assert_eq!(rc.locations[0].path, "/admin");
         assert_eq!(rc.locations[1].path, "/api");
         // No default_backend fallback: an unmatched path -> None -> 404.
@@ -1736,12 +1752,12 @@ proxy_pass = "http://127.0.0.1:6000"
 
     #[test]
     fn config_from_str_allows_only_default_catch_all() {
-        let toml = r#"
-[default]
-[[default.locations]]
-proxy_pass = "http://127.0.0.1:9999"
+        let yaml = r#"
+default:
+  locations:
+    - proxy_pass: "http://127.0.0.1:9999"
 "#;
-        let cfg = Config::from_str(toml).unwrap();
+        let cfg = Config::from_str(yaml).unwrap();
         assert!(cfg.domains.is_empty());
         assert!(cfg.default.is_some());
         assert!(build_domain_names(&cfg).is_empty());
@@ -1749,10 +1765,10 @@ proxy_pass = "http://127.0.0.1:9999"
 
     #[test]
     fn config_from_str_default_with_no_locations_is_404_for_everything() {
-        let toml = r#"
-[default]
+        let yaml = r#"
+default: {}
 "#;
-        let cfg = Config::from_str(toml).unwrap();
+        let cfg = Config::from_str(yaml).unwrap();
         assert!(cfg.default.as_ref().unwrap().locations.is_empty());
         let rc = build_default_route_config(&cfg).unwrap().unwrap();
         assert!(rc.select_location("/").is_none());
@@ -1761,58 +1777,60 @@ proxy_pass = "http://127.0.0.1:9999"
 
     #[test]
     fn build_default_route_config_none_without_default() {
-        let toml = r#"
-[[domains]]
-name = "example.local"
-[[domains.locations]]
-proxy_pass = "http://127.0.0.1:8080"
+        let yaml = r#"
+domains:
+  - name: example.local
+    locations:
+      - proxy_pass: "http://127.0.0.1:8080"
 "#;
-        let cfg = Config::from_str(toml).unwrap();
+        let cfg = Config::from_str(yaml).unwrap();
         assert!(build_default_route_config(&cfg).unwrap().is_none());
     }
 
     #[test]
     fn config_from_str_rejects_default_bad_path() {
-        let toml = r#"
-[default]
-[[default.locations]]
-path = "api"
-proxy_pass = "http://127.0.0.1:5000"
+        let yaml = r#"
+default:
+  locations:
+    - path: api
+      proxy_pass: "http://127.0.0.1:5000"
 "#;
-        let err = Config::from_str(toml).unwrap_err().to_string();
+        let err = Config::from_str(yaml).unwrap_err().to_string();
         assert!(err.contains("must start with '/'"), "got: {err}");
     }
 
     #[test]
     fn config_from_str_rejects_default_duplicate_path() {
-        let toml = r#"
-[default]
-[[default.locations]]
-path = "/api"
-proxy_pass = "http://127.0.0.1:5000"
-[[default.locations]]
-path = "/api"
-proxy_pass = "http://127.0.0.1:6000"
+        let yaml = r#"
+default:
+  locations:
+    - path: /api
+      proxy_pass: "http://127.0.0.1:5000"
+    - path: /api
+      proxy_pass: "http://127.0.0.1:6000"
 "#;
-        let err = Config::from_str(toml).unwrap_err().to_string();
-        assert!(err.contains("duplicate location path \"/api\" in [default]"), "got: {err}");
+        let err = Config::from_str(yaml).unwrap_err().to_string();
+        assert!(
+            err.contains("duplicate location path \"/api\" in the default section"),
+            "got: {err}"
+        );
     }
 
-    // --- [service] reserved domain ------------------------------------------
+    // --- `service` reserved domain ------------------------------------------
 
     #[test]
     fn config_from_str_parses_service_section() {
-        let toml = r#"
-[[domains]]
-name = "example.local"
-[[domains.locations]]
-proxy_pass = "http://127.0.0.1:8080"
+        let yaml = r#"
+domains:
+  - name: example.local
+    locations:
+      - proxy_pass: "http://127.0.0.1:8080"
 
-[service]
-name = "Service.Example.COM."
-reserve_default = true
+service:
+  name: "Service.Example.COM."
+  reserve_default: true
 "#;
-        let cfg = Config::from_str(toml).unwrap();
+        let cfg = Config::from_str(yaml).unwrap();
         let svc = cfg.service.as_ref().expect("service present");
         assert_eq!(svc.name.as_deref(), Some("service.example.com"));
         assert!(svc.reserve_default);
@@ -1823,58 +1841,64 @@ reserve_default = true
 
     #[test]
     fn config_from_str_allows_service_only() {
-        let toml = r#"
-[service]
-name = "service.local"
+        let yaml = r#"
+service:
+  name: service.local
 "#;
-        let cfg = Config::from_str(toml).unwrap();
+        let cfg = Config::from_str(yaml).unwrap();
         assert!(cfg.domains.is_empty());
         assert!(cfg.default.is_none());
-        assert_eq!(cfg.service.as_ref().unwrap().name.as_deref(), Some("service.local"));
+        assert_eq!(
+            cfg.service.as_ref().unwrap().name.as_deref(),
+            Some("service.local")
+        );
     }
 
     #[test]
     fn config_from_str_rejects_service_reserving_nothing() {
-        let toml = r#"
-[[domains]]
-name = "example.local"
-[[domains.locations]]
-proxy_pass = "http://127.0.0.1:8080"
+        let yaml = r#"
+domains:
+  - name: example.local
+    locations:
+      - proxy_pass: "http://127.0.0.1:8080"
 
-[service]
+service: {}
 "#;
-        let err = Config::from_str(toml).unwrap_err().to_string();
+        let err = Config::from_str(yaml).unwrap_err().to_string();
         assert!(err.contains("reserves nothing"), "got: {err}");
     }
 
     #[test]
     fn config_from_str_rejects_service_domain_collision() {
-        let toml = r#"
-[[domains]]
-name = "service.example.com"
-[[domains.locations]]
-proxy_pass = "http://127.0.0.1:8080"
+        let yaml = r#"
+domains:
+  - name: service.example.com
+    locations:
+      - proxy_pass: "http://127.0.0.1:8080"
 
-[service]
-name = "service.example.com"
+service:
+  name: service.example.com
 "#;
-        let err = Config::from_str(toml).unwrap_err().to_string();
-        assert!(err.contains("cannot be both proxied and reserved"), "got: {err}");
+        let err = Config::from_str(yaml).unwrap_err().to_string();
+        assert!(
+            err.contains("cannot be both proxied and reserved"),
+            "got: {err}"
+        );
     }
 
     #[test]
     fn config_from_str_rejects_service_cert_without_name() {
-        let toml = r#"
-[[domains]]
-name = "example.local"
-[[domains.locations]]
-proxy_pass = "http://127.0.0.1:8080"
+        let yaml = r#"
+domains:
+  - name: example.local
+    locations:
+      - proxy_pass: "http://127.0.0.1:8080"
 
-[service]
-reserve_default = true
-cert_path = "/etc/certs/service/fullchain.pem"
+service:
+  reserve_default: true
+  cert_path: /etc/certs/service/fullchain.pem
 "#;
-        let err = Config::from_str(toml).unwrap_err().to_string();
+        let err = Config::from_str(yaml).unwrap_err().to_string();
         assert!(err.contains("require a `name`"), "got: {err}");
     }
 
@@ -1887,64 +1911,61 @@ cert_path = "/etc/certs/service/fullchain.pem"
 
     #[test]
     fn config_from_str_rejects_duplicate_domain() {
-        let toml = r#"
-[[domains]]
-name = "example.local"
-[[domains.locations]]
-proxy_pass = "http://127.0.0.1:8080"
-[[domains]]
-name = "example.local"
-[[domains.locations]]
-proxy_pass = "http://127.0.0.1:8081"
+        let yaml = r#"
+domains:
+  - name: example.local
+    locations:
+      - proxy_pass: "http://127.0.0.1:8080"
+  - name: example.local
+    locations:
+      - proxy_pass: "http://127.0.0.1:8081"
 "#;
-        let err = Config::from_str(toml).unwrap_err().to_string();
+        let err = Config::from_str(yaml).unwrap_err().to_string();
         assert!(err.contains("duplicate domain entry"), "got: {err}");
         assert!(err.contains("example.local"), "got: {err}");
     }
 
     #[test]
     fn config_from_str_rejects_duplicate_domain_after_normalization() {
-        let toml = r#"
-[[domains]]
-name = "Example.COM"
-[[domains.locations]]
-proxy_pass = "http://127.0.0.1:8080"
-[[domains]]
-name = "example.com."
-[[domains.locations]]
-proxy_pass = "http://127.0.0.1:8081"
+        let yaml = r#"
+domains:
+  - name: Example.COM
+    locations:
+      - proxy_pass: "http://127.0.0.1:8080"
+  - name: example.com.
+    locations:
+      - proxy_pass: "http://127.0.0.1:8081"
 "#;
-        let err = Config::from_str(toml).unwrap_err().to_string();
+        let err = Config::from_str(yaml).unwrap_err().to_string();
         assert!(err.contains("duplicate domain entry"), "got: {err}");
     }
 
     #[test]
     fn config_from_str_rejects_bad_path() {
-        let toml = r#"
-[[domains]]
-name = "example.local"
-[[domains.locations]]
-path = "api"
-proxy_pass = "http://127.0.0.1:5000"
+        let yaml = r#"
+domains:
+  - name: example.local
+    locations:
+      - path: api
+        proxy_pass: "http://127.0.0.1:5000"
 "#;
-        let err = Config::from_str(toml).unwrap_err().to_string();
+        let err = Config::from_str(yaml).unwrap_err().to_string();
         assert!(err.contains("must start with '/'"), "got: {err}");
         assert!(err.contains("example.local"), "got: {err}");
     }
 
     #[test]
     fn config_from_str_rejects_duplicate_location_path() {
-        let toml = r#"
-[[domains]]
-name = "example.local"
-[[domains.locations]]
-path = "/api"
-proxy_pass = "http://127.0.0.1:5000"
-[[domains.locations]]
-path = "/api"
-proxy_pass = "http://127.0.0.1:6000"
+        let yaml = r#"
+domains:
+  - name: example.local
+    locations:
+      - path: /api
+        proxy_pass: "http://127.0.0.1:5000"
+      - path: /api
+        proxy_pass: "http://127.0.0.1:6000"
 "#;
-        let err = Config::from_str(toml).unwrap_err().to_string();
+        let err = Config::from_str(yaml).unwrap_err().to_string();
         assert!(err.contains("duplicate location path"), "got: {err}");
         assert!(err.contains("/api"), "got: {err}");
         assert!(err.contains("example.local"), "got: {err}");
@@ -1952,36 +1973,34 @@ proxy_pass = "http://127.0.0.1:6000"
 
     #[test]
     fn config_from_str_duplicate_location_path_caught_after_normalization() {
-        let toml = r#"
-[[domains]]
-name = "example.local"
-[[domains.locations]]
-path = "/api"
-proxy_pass = "http://127.0.0.1:5000"
-[[domains.locations]]
-path = "/api/"
-proxy_pass = "http://127.0.0.1:6000"
+        let yaml = r#"
+domains:
+  - name: example.local
+    locations:
+      - path: /api
+        proxy_pass: "http://127.0.0.1:5000"
+      - path: /api/
+        proxy_pass: "http://127.0.0.1:6000"
 "#;
-        let err = Config::from_str(toml).unwrap_err().to_string();
+        let err = Config::from_str(yaml).unwrap_err().to_string();
         assert!(err.contains("duplicate location path"), "got: {err}");
         assert!(err.contains("/api\""), "got: {err}");
     }
 
     #[test]
     fn config_from_str_allows_same_path_in_different_domains() {
-        let toml = r#"
-[[domains]]
-name = "a.local"
-[[domains.locations]]
-path = "/api"
-proxy_pass = "http://127.0.0.1:5000"
-[[domains]]
-name = "b.local"
-[[domains.locations]]
-path = "/api"
-proxy_pass = "http://127.0.0.1:5000"
+        let yaml = r#"
+domains:
+  - name: a.local
+    locations:
+      - path: /api
+        proxy_pass: "http://127.0.0.1:5000"
+  - name: b.local
+    locations:
+      - path: /api
+        proxy_pass: "http://127.0.0.1:5000"
 "#;
-        let cfg = Config::from_str(toml).unwrap();
+        let cfg = Config::from_str(yaml).unwrap();
         assert_eq!(cfg.domains.len(), 2);
         assert_eq!(cfg.domains[0].locations[0].path, "/api");
         assert_eq!(cfg.domains[1].locations[0].path, "/api");
@@ -1991,105 +2010,111 @@ proxy_pass = "http://127.0.0.1:5000"
 
     #[test]
     fn config_from_str_rejects_location_with_both_proxy_pass_and_return() {
-        let toml = r#"
-[[domains]]
-name = "example.local"
-[[domains.locations]]
-path = "/api"
-proxy_pass = "http://127.0.0.1:5000"
-return = 404
+        let yaml = r#"
+domains:
+  - name: example.local
+    locations:
+      - path: /api
+        proxy_pass: "http://127.0.0.1:5000"
+        return: 404
 "#;
-        let err = Config::from_str(toml).unwrap_err().to_string();
-        assert!(err.contains("either `proxy_pass` or `return`"), "got: {err}");
+        let err = Config::from_str(yaml).unwrap_err().to_string();
+        assert!(
+            err.contains("either `proxy_pass` or `return`"),
+            "got: {err}"
+        );
     }
 
     #[test]
     fn config_from_str_rejects_location_with_neither_proxy_pass_nor_return() {
-        let toml = r#"
-[[domains]]
-name = "example.local"
-[[domains.locations]]
-path = "/api"
+        let yaml = r#"
+domains:
+  - name: example.local
+    locations:
+      - path: /api
 "#;
-        let err = Config::from_str(toml).unwrap_err().to_string();
-        assert!(err.contains("either `proxy_pass` or `return`"), "got: {err}");
+        let err = Config::from_str(yaml).unwrap_err().to_string();
+        assert!(
+            err.contains("either `proxy_pass` or `return`"),
+            "got: {err}"
+        );
     }
 
     #[test]
     fn config_from_str_rejects_proxy_pass_missing_scheme() {
-        let toml = r#"
-[[domains]]
-name = "example.local"
-[[domains.locations]]
-path = "/api"
-proxy_pass = "127.0.0.1:5000"
+        let yaml = r#"
+domains:
+  - name: example.local
+    locations:
+      - path: /api
+        proxy_pass: "127.0.0.1:5000"
 "#;
-        let err = Config::from_str(toml).unwrap_err().to_string();
+        let err = Config::from_str(yaml).unwrap_err().to_string();
         assert!(err.contains("missing scheme"), "got: {err}");
     }
 
     #[test]
     fn config_from_str_rejects_proxy_pass_bad_scheme() {
-        let toml = r#"
-[[domains]]
-name = "example.local"
-[[domains.locations]]
-path = "/api"
-proxy_pass = "ftp://127.0.0.1:5000"
+        let yaml = r#"
+domains:
+  - name: example.local
+    locations:
+      - path: /api
+        proxy_pass: "ftp://127.0.0.1:5000"
 "#;
-        let err = Config::from_str(toml).unwrap_err().to_string();
+        let err = Config::from_str(yaml).unwrap_err().to_string();
         assert!(err.contains("missing scheme"), "got: {err}");
     }
 
     #[test]
     fn config_from_str_rejects_proxy_pass_missing_host() {
-        let toml = r#"
-[[domains]]
-name = "example.local"
-[[domains.locations]]
-path = "/api"
-proxy_pass = "http://"
+        let yaml = r#"
+domains:
+  - name: example.local
+    locations:
+      - path: /api
+        proxy_pass: "http://"
 "#;
-        let err = Config::from_str(toml).unwrap_err().to_string();
+        let err = Config::from_str(yaml).unwrap_err().to_string();
         assert!(err.contains("missing host"), "got: {err}");
     }
 
     #[test]
     fn config_from_str_rejects_proxy_pass_with_path() {
-        let toml = r#"
-[[domains]]
-name = "example.local"
-[[domains.locations]]
-path = "/api"
-proxy_pass = "http://127.0.0.1:5000/v1"
+        let yaml = r#"
+domains:
+  - name: example.local
+    locations:
+      - path: /api
+        proxy_pass: "http://127.0.0.1:5000/v1"
 "#;
-        let err = Config::from_str(toml).unwrap_err().to_string();
+        let err = Config::from_str(yaml).unwrap_err().to_string();
         assert!(err.contains("path is not allowed"), "got: {err}");
     }
 
     #[test]
     fn config_from_str_rejects_return_status_out_of_range() {
-        let toml = r#"
-[[domains]]
-name = "example.local"
-[[domains.locations]]
-path = "/api"
-return = 99
+        let yaml = r#"
+domains:
+  - name: example.local
+    locations:
+      - path: /api
+        return: 99
 "#;
-        let err = Config::from_str(toml).unwrap_err().to_string();
+        let err = Config::from_str(yaml).unwrap_err().to_string();
         assert!(err.contains("not a valid HTTP status"), "got: {err}");
     }
 
     #[test]
     fn config_from_str_rejects_return_redirect_with_empty_location() {
-        let toml = r#"
-[[domains]]
-name = "example.local"
-[[domains.locations]]
-path = "/old"
-return = { status = 301, location = "" }
+        let yaml = r#"
+domains:
+  - name: example.local
+    locations:
+      - path: /old
+        return: { status: 301, location: "" }
 "#;
-        let err = Config::from_str(toml).unwrap_err().to_string();
+        let err = Config::from_str(yaml).unwrap_err().to_string();
         assert!(err.contains("non-empty `location`"), "got: {err}");
     }
 }

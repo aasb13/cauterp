@@ -24,7 +24,7 @@
 *.key
 
 # Local config override.
-/config.local.toml
+/config.local.yaml
 
 # Files not needed to build the image.
 /README.md

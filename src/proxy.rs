@@ -87,18 +87,18 @@ fn client_ip(req: &Request) -> Option<std::net::IpAddr> {
 // Config / routing types
 // -----------------------------------------------------------------------
 
-/// One `[[domains.locations]]` entry — an nginx-style `location` block: a URL
-/// path prefix and what to do with requests that match it. Exactly one of
-/// `proxy_pass` / `return` selects the action:
+/// One entry in a domain's `locations` list — an nginx-style `location`
+/// block: a URL path prefix and what to do with requests that match it.
+/// Exactly one of `proxy_pass` / `return` selects the action:
 ///
-///   - `proxy_pass = "http://127.0.0.1:8080"` (or `https://host:port`)
+///   - `proxy_pass: "http://127.0.0.1:8080"` (or `https://host:port`)
 ///     forwards the request to that backend. The URL **scheme** differentiates
 ///     plain HTTP from TLS, and the **port is part of the URL** — no separate
 ///     sub-table needed. The path and query are forwarded unchanged, and the
 ///     original `Host` header (the public domain) is preserved.
-///   - `return = 404` answers the request directly with that HTTP status and
+///   - `return: 404` answers the request directly with that HTTP status and
 ///     an empty body — nginx's `return 404;`.
-///   - `return = { status = 301, location = "https://elsewhere/" }` answers
+///   - `return: { status: 301, location: "https://elsewhere/" }` answers
 ///     with a redirect — nginx's `return 301 https://elsewhere/;`.
 ///
 /// `path` defaults to `/` (matches everything) when omitted. Matching is a
@@ -120,10 +120,10 @@ pub struct Location {
     #[serde(default)]
     pub proxy_pass: Option<String>,
     /// Answer the request directly (no backend) — nginx's `return`. Either a
-    /// bare status code (`return = 404`) or a redirect table
-    /// (`return = { status = 301, location = "https://..." }`). Mutually
-    /// exclusive with [`Location::proxy_pass`]. Renamed from the TOML key
-    /// `return` (a Rust keyword) via serde.
+    /// bare status code (`return: 404`) or a redirect table
+    /// (`return: { status: 301, location: "https://..." }`). Mutually
+    /// exclusive with [`Location::proxy_pass`]. Renamed to the config key
+    /// `return` (a Rust keyword, hence the `_` suffix on the field) via serde.
     #[serde(default, rename = "return")]
     pub return_: Option<Return>,
 }
@@ -133,14 +133,11 @@ pub struct Location {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(untagged)]
 pub enum Return {
-    /// `return = 404` — respond with this status and an empty body.
+    /// `return: 404` — respond with this status and an empty body.
     Status(u16),
-    /// `return = { status = 301, location = "https://..." }` — respond with
+    /// `return: { status: 301, location: "https://..." }` — respond with
     /// this status and a `Location` header (a redirect).
-    Redirect {
-        status: u16,
-        location: String,
-    },
+    Redirect { status: u16, location: String },
 }
 
 /// Serde default for [`Location::path`] = `/`.
@@ -165,10 +162,7 @@ pub enum Action {
     /// Forward to a backend. `https` selects TLS vs plain HTTP (taken from the
     /// `proxy_pass` URL scheme); `authority` is the `host:port` from that URL
     /// (the connection target and the access-log `backend` field).
-    Proxy {
-        https: bool,
-        authority: String,
-    },
+    Proxy { https: bool, authority: String },
     /// Answer directly: a status and an optional `Location` header (redirect).
     /// Not proxied, so no access-log `backend`.
     Return {
@@ -177,7 +171,7 @@ pub enum Action {
     },
 }
 
-/// Resolve a raw [`Location`] (parsed from TOML) into a [`ResolvedLocation`],
+/// Resolve a raw [`Location`] (parsed from the config) into a [`ResolvedLocation`],
 /// given its already-normalized path. Validates:
 ///   - exactly one of `proxy_pass` / `return` is set;
 ///   - `proxy_pass` is a `http://` or `https://` URL with a non-empty host
@@ -208,7 +202,10 @@ pub fn resolve_location(
             };
             let authority = authority.trim_end_matches('/');
             if authority.is_empty() {
-                return Err(format!("location proxy_pass {url:?}: missing host (use http://host:port)").into());
+                return Err(format!(
+                    "location proxy_pass {url:?}: missing host (use http://host:port)"
+                )
+                .into());
             }
             if authority.contains('/') {
                 return Err(format!(
@@ -217,7 +214,10 @@ pub fn resolve_location(
                 )
                 .into());
             }
-            Action::Proxy { https, authority: authority.to_string() }
+            Action::Proxy {
+                https,
+                authority: authority.to_string(),
+            }
         }
         (None, Some(ret)) => match ret {
             Return::Status(s) => {
@@ -230,7 +230,9 @@ pub fn resolve_location(
             Return::Redirect { status, location } => {
                 validate_status(*status)?;
                 if location.trim().is_empty() {
-                    return Err("location return: a redirect requires a non-empty `location`".into());
+                    return Err(
+                        "location return: a redirect requires a non-empty `location`".into(),
+                    );
                 }
                 Action::Return {
                     status: *status,
@@ -305,12 +307,12 @@ fn prefix_matches(prefix: &str, path: &str) -> bool {
 /// while in-flight requests keep their old snapshot until they complete.
 pub type BackendMap = ArcSwap<HashMap<String, RouteConfig>>;
 
-/// The optional `[default]` catch-all routing config, behind [`ArcSwap`] for
+/// The optional `default` catch-all routing config, behind [`ArcSwap`] for
 /// the same zero-downtime hot-reload reason as [`BackendMap`]. `None` = no
-/// `[default]` section configured (unmatched hosts fail closed with 444).
+/// `default` section configured (unmatched hosts fail closed with 444).
 pub type DefaultRouteMap = Arc<ArcSwap<Option<RouteConfig>>>;
 
-/// The optional `[service]` reserved-domain config, behind [`ArcSwap`] for the
+/// The optional `service` reserved-domain config, behind [`ArcSwap`] for the
 /// same zero-downtime hot-reload reason. `None` = no reserved routes (everything
 /// is proxied / fail-closed).
 pub type ServiceMap = Arc<ArcSwap<Option<crate::ServiceConfig>>>;
@@ -760,11 +762,11 @@ impl Service<Upgraded> for WsTunnel {
 #[derive(Clone)]
 pub struct ProxyService {
     backends: Arc<BackendMap>,
-    /// Optional `[default]` catch-all routing config. `None` (no `[default]`
+    /// Optional `default` catch-all routing config. `None` (no `default`
     /// section in config) = unmatched hosts fail closed with 444, as before.
     /// `ArcSwap`-backed so a SIGHUP reload swaps it atomically with `backends`.
     default_route: DefaultRouteMap,
-    /// Optional `[service]` config: a reserved domain (and/or the reserved
+    /// Optional `service` config: a reserved domain (and/or the reserved
     /// no-domain default route) that the proxy answers *itself* with built-in
     /// content instead of forwarding to a backend. `None` = no reserved routes.
     /// `ArcSwap`-backed so a SIGHUP reload swaps it atomically.
@@ -957,15 +959,15 @@ impl ProxyService {
         // Resolve the destination. The core invariant — SNI must equal the
         // request authority whenever both are present — is unchanged: a
         // divergence is a smuggling signal and is rejected with 444 regardless
-        // of any `[default]`/`[service]` config. Within that constraint, the
-        // destination is one of: (a) the reserved `[service]` domain, answered
+        // of any `default`/`service` config. Within that constraint, the
+        // destination is one of: (a) the reserved `service` domain, answered
         // by the proxy itself with built-in content; (b) a configured domain,
-        // proxied to its backend; (c) the `[default]` catch-all backend; or
+        // proxied to its backend; (c) the `default` catch-all backend; or
         // (d) the reserved no-domain default route (`reserve_default`); else
         // fail closed with 444 (the historical behaviour).
         //
         // Precedence: the exact service domain wins over proxying; for an
-        // unmatched host, `reserve_default` shadows the `[default]` backend.
+        // unmatched host, `reserve_default` shadows the `default` backend.
         //
         // Load the *current* ArcSwap snapshots once per request — a SIGHUP
         // config reload swaps the ArcSwaps, so the very next request sees the
@@ -1069,12 +1071,12 @@ impl ProxyService {
 
         // Resolve the routing config and pick the backend: the domain's
         // longest-matching path-prefix route, or its default backend. For a
-        // host that matched no configured domain, the `[default]` catch-all's
+        // host that matched no configured domain, the `default` catch-all's
         // routing config is used (with the same path-prefix semantics).
         let route_cfg = match backends.get(&domain) {
             Some(rc) => rc,
             None => match default.as_ref() {
-                // A `[default]` existed for the unmatched domain (guaranteed by
+                // A `default` existed for the unmatched domain (guaranteed by
                 // the resolution match above); use it to preserve path-routing.
                 Some(rc) => rc,
                 // Defensive only: never panic.
@@ -1280,7 +1282,7 @@ impl ProxyService {
 /// 444 status line + an empty body and then close. See README for the caveat
 /// and how it could be made stricter.
 impl ProxyService {
-    /// Serve a reserved (`[service]`) request: answered by the proxy *itself*
+    /// Serve a reserved (`service`) request: answered by the proxy *itself*
     /// with built-in content (currently a hello-world placeholder) instead of
     /// forwarding to a backend.
     ///
@@ -1295,7 +1297,7 @@ impl ProxyService {
     }
 }
 
-/// Reserved (`[service]`) response: a minimal hello-world page. A placeholder
+/// Reserved (`service`) response: a minimal hello-world page. A placeholder
 /// for future value-added routes (a dashboard, `/health`) mounted on the
 /// reserved domain — served by the proxy itself, never forwarded to a backend.
 fn reserved_response() -> Response {
@@ -1342,13 +1344,13 @@ fn gateway_timeout() -> Response {
 }
 
 /// nginx-style `return`: answer directly with a status (and an optional
-/// `Location` header for a redirect). Used by `[[domains.locations]]` entries
+/// `Location` header for a redirect). Used by `locations` entries
 /// with a `return` action. Empty body (like nginx's default for a bare
 /// `return <status>`). Not proxied → no access-log entry (logged at INFO at
 /// the call site).
 fn return_response(status: u16, location: Option<&str>) -> Response {
-    let mut builder =
-        Response::builder().status(StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR));
+    let mut builder = Response::builder()
+        .status(StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR));
     if let Some(loc) = location {
         builder = builder.header(header::LOCATION, loc);
     }
@@ -1500,18 +1502,28 @@ mod tests {
         }
     }
 
-    // --- reserved_response (the [service] placeholder) --------------------------
+    // --- reserved_response (the service placeholder) ----------------------------
 
     #[test]
     fn reserved_response_is_hello_world() {
         let resp = reserved_response();
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(
-            resp.headers().get("content-type").and_then(|v| v.to_str().ok()),
+            resp.headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok()),
             Some("text/html; charset=utf-8")
         );
-        assert_eq!(resp.headers().get("cache-control").and_then(|v| v.to_str().ok()), Some("no-store"));
-        assert!(resp.body().size_hint().lower() > 0, "body should be non-empty");
+        assert_eq!(
+            resp.headers()
+                .get("cache-control")
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        assert!(
+            resp.body().size_hint().lower() > 0,
+            "body should be non-empty"
+        );
     }
 
     // --- prefix_matches: the segment-boundary decision (Q2) -----------------
@@ -1549,7 +1561,7 @@ mod tests {
         assert!(!prefix_matches("/api", "/a"));
         assert!(!prefix_matches("/api", "/"));
     }
-// --- RouteConfig::select_location: longest-match, no fallback -----------
+    // --- RouteConfig::select_location: longest-match, no fallback -----------
 
     #[test]
     fn select_location_no_match_returns_none() {
@@ -1636,7 +1648,7 @@ mod tests {
         }
     }
 
-// --- resolve_location: proxy_pass URL parsing ---------------------------
+    // --- resolve_location: proxy_pass URL parsing ---------------------------
 
     #[test]
     fn resolve_location_parses_http_and_https() {

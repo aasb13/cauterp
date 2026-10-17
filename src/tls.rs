@@ -28,17 +28,17 @@
 //! that connects to our IP on :443 without SNI, or with an SNI we don't serve,
 //! must never receive a certificate or a domain name from us.
 //!
-//! A `[default]` section in `config.toml` **opt-in** relaxes this: when a
+//! A `default` section in `config.yaml` **opt-in** relaxes this: when a
 //! default certificate is configured, connections whose SNI is absent or
 //! unmatched are served that default certificate (and then routed to the
 //! default backend by the proxy layer) instead of failing closed. See
-//! [`CertStore`] and `crate::DefaultConfig`. Without a `[default]` section,
+//! [`CertStore`] and `crate::DefaultConfig`. Without a `default` section,
 //! behaviour is exactly the fail-closed default described above.
 //!
 //! ## Hot-reload (SIGHUP)
 //!
 //! Because the configs map lives behind [`ArcSwap`], replacing it is a single
-//! atomic store. The SIGHUP handler in `main.rs` re-reads `config.toml`,
+//! atomic store. The SIGHUP handler in `main.rs` re-reads `config.yaml`,
 //! rebuilds the backend routing table + domain-name set, calls
 //! [`build_cert_maps`] to rebuild the cert maps, and swaps all three via
 //! `ArcSwap::store`. Every *new* handshake/request immediately sees the
@@ -82,7 +82,7 @@ type CertMaps = (
     HashMap<String, ASN1Time>,
 );
 
-/// A loaded `[default]` catch-all certificate: the optional `rustls` server
+/// A loaded `default` catch-all certificate: the optional `rustls` server
 /// config, plus (when present) its resolved disk path and loaded not-after
 /// timestamp for the expiry monitor.
 type DefaultCertBundle = (
@@ -100,8 +100,8 @@ pub struct CertStore {
     /// current time and against the cert files on disk (renewal detection).
     /// Also `ArcSwap`-backed so it stays in sync after a hot-reload.
     pub loaded_expiry: ArcSwap<HashMap<String, ASN1Time>>,
-    /// Optional `[default]` catch-all certificate, served for connections whose
-    /// SNI is absent or matches no configured domain. `None` (no `[default]`
+    /// Optional `default` catch-all certificate, served for connections whose
+    /// SNI is absent or matches no configured domain. `None` (no `default`
     /// section in config) = fail-closed: unknown/missing SNI is rejected. Also
     /// `ArcSwap`-backed so it stays in sync after a hot-reload.
     pub default_config: ArcSwap<Option<Arc<rustls::ServerConfig>>>,
@@ -113,8 +113,8 @@ pub struct CertStore {
 
 impl CertStore {
     /// Load a certificate + key for every domain in `config`, building a
-    /// `rustls::ServerConfig` for each, plus the optional `[default]`
-    /// catch-all certificate (`default`).
+    /// `rustls::ServerConfig` for each, plus the optional `default`
+    /// catch-all certificate.
     ///
     /// If a domain entry specifies explicit `cert_path` / `key_path`, those are
     /// used directly. Otherwise we fall back to the conventional layout:
@@ -122,7 +122,7 @@ impl CertStore {
     /// `<certs_dir>/<domain>/privkey.pem`. A domain listed in config but
     /// missing on disk (or unreadable) is a startup error: we refuse to run
     /// rather than silently failing closed for that domain at handshake time.
-    /// The same applies to the default certificate when a `[default]` section
+    /// The same applies to the default certificate when a `default` section
     /// is configured (it resolves to `<certs_dir>/default/...` by default).
     pub fn load(
         config: &[DomainConfig],
@@ -182,7 +182,7 @@ pub fn build_cert_maps(
         configs.insert(domain.name.clone(), Arc::new(cfg));
         loaded_expiry.insert(domain.name.clone(), not_after);
     }
-    // The reserved `[service]` domain is served by the proxy itself (no
+    // The reserved `service` domain is served by the proxy itself (no
     // backend), but still needs a certificate for its hostname. Load it into
     // the same config map keyed by SNI, so TLS termination and the cert-expiry
     // monitor treat it exactly like a domain — the only difference is that the
@@ -208,9 +208,9 @@ pub fn build_cert_maps(
     Ok((configs, loaded_expiry))
 }
 
-/// Build the optional `[default]` catch-all certificate: a single
+/// Build the optional `default` catch-all certificate: a single
 /// `rustls::ServerConfig` served for connections whose SNI is absent or
-/// matches no configured domain. Returns `(None, None)` when no `[default]`
+/// matches no configured domain. Returns `(None, None)` when no `default`
 /// section is configured (fail-closed remains in effect).
 ///
 /// The certificate files resolve identically to a domain's (explicit
@@ -293,7 +293,7 @@ impl DynamicConfigProvider for CertStore {
         // connections; this WARN line records the *reject decision*.
         let result: Result<Arc<rustls::ServerConfig>, BoxError> = {
             // Load the *current* snapshot of the configs map and the optional
-            // `[default]` catch-all cert. This is what makes SIGHUP hot-reload
+            // `default` catch-all cert. This is what makes SIGHUP hot-reload
             // work: after a reload swaps the `ArcSwap`s, every new handshake
             // reads the fresh maps here, while in-flight connections still hold
             // their old `Arc<ServerConfig>`.
@@ -471,7 +471,7 @@ pub fn check_cert_expiry(
     }
 }
 
-/// Check the `[default]` catch-all certificate's expiry, mirroring the
+/// Check the `default` catch-all certificate's expiry, mirroring the
 /// per-domain served-cert health + renewal-detection checks in
 /// [`check_cert_expiry`], but for the single default cert with an explicit
 /// path (the default cert isn't keyed by a domain name).
@@ -481,11 +481,7 @@ pub fn check_cert_expiry(
 /// detection can re-read the disk cert. `log_healthy` should be `true` at
 /// startup and `false` for periodic checks (same convention as
 /// [`check_cert_expiry`]).
-pub fn check_default_cert_expiry(
-    cert_path: &Path,
-    loaded: &ASN1Time,
-    log_healthy: bool,
-) {
+pub fn check_default_cert_expiry(cert_path: &Path, loaded: &ASN1Time, log_healthy: bool) {
     let now = ASN1Time::now();
 
     // 1. Served-cert health.

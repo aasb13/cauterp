@@ -23,7 +23,7 @@ ExecStartPre=/bin/sh -c 'test -d "$CAUTERP_LOG_DIR" && test -w "$CAUTERP_LOG_DIR
 
 ExecStart=/usr/local/bin/cauterp
 # Zero-downtime hot-reload: `systemctl reload cauterp` sends SIGHUP, which
-# re-reads config.toml + every cert+key from disk and atomically swaps the
+# re-reads config.yaml + every cert+key from disk and atomically swaps the
 # in-memory routing table, domain set, and cert maps. New requests/handshakes
 # immediately see the updated config; in-flight connections keep their old
 # snapshot. This is the nginx-equivalent — use it after ANY config or cert
@@ -36,7 +36,7 @@ ExecReload=/bin/kill -HUP $MAINPID
 # same values as CLI flags; a CLI flag takes precedence over the env var, so an
 # operator can override a single value on the ExecStart= line without editing
 # the Environment= block.
-Environment=CAUTERP_CONFIG=/etc/cauterp/config.toml
+Environment=CAUTERP_CONFIG=/etc/cauterp/config.yaml
 Environment=CAUTERP_CERTS_DIR=/etc/cauterp/certs
 Environment=CAUTERP_LOG_DIR=/var/log/cauterp
 Environment=CAUTERP_HTTPS_ADDR=0.0.0.0:443

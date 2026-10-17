@@ -28,9 +28,12 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "net
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 
-# Config parsing. config.toml maps domain -> backend address.
+# Config parsing. config.yaml maps domain -> backend address.
 serde = { version = "1", features = ["derive"] }
-toml = "0.8"
+# YAML parser for the config. `serde_yaml` is archived upstream (its published
+# version literally reads `+deprecated`); `serde_norway` is a maintained fork
+# that keeps the same API and the same `from_str` entry point.
+serde_norway = "0.9"
 
 # CLI argument parsing (derive macros, similar to serde's derive).
 clap = { version = "4", features = ["derive", "env"] }

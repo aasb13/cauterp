@@ -8,49 +8,48 @@ fail-closed TLS-terminating reverse proxy built on the
 
 The config schema was rewritten in commit `1b6f981` ("Remove deepseek slop")
 from a `backend`/`[[domains.routes]]`/`[domains.backend_tls]` schema to an
-**nginx-style `locations` schema**. The README, `config.toml`, and
+**nginx-style `locations` schema**; the file format is YAML (`config.yaml`,
+parsed with `serde_norway`). The README, `config.yaml`, and
 `DEFAULT_CONFIG` constant now all reflect the current schema. If you change the
 schema, update **all four**: the `DomainConfig`/`DefaultConfig`/`ServiceConfig`
 structs in `src/main.rs`, the `DEFAULT_CONFIG` constant, the committed
-`config.toml`, **and** the README.
+`config.yaml`, **and** the README.
 
-```toml
-[[domains]]
-name = "example.local"
-[[domains.locations]]                     # path defaults to "/" when omitted
-proxy_pass = "http://127.0.0.1:8080"      # or "https://host:port" for TLS backend
-# OR
-return = 404                              # bare status, empty body
-# OR
-return = { status = 301, location = "https://elsewhere/" }   # redirect
+```yaml
+domains:
+  - name: example.local
+    locations:
+      - proxy_pass: "http://127.0.0.1:8080"   # or "https://host:port" for TLS
+        # path defaults to "/" when omitted
+      # OR a direct answer:
+      #   return: 404                                    # bare status, empty body
+      #   return: { status: 301, location: "https://elsewhere/" }   # redirect
 
-[[domains]]
-name = "app.example.com"
-forward_host = true                       # opt-in X-Forwarded-Host
-forward_port = true                       # opt-in X-Forwarded-Port (=443)
-[[domains.locations]]
-path = "/api"                             # segment-boundary prefix match
-proxy_pass = "https://10.0.0.5:8443"
-[[domains.locations]]
-path = "/admin"
-return = 403
+  - name: app.example.com
+    forward_host: true                        # opt-in X-Forwarded-Host
+    forward_port: true                        # opt-in X-Forwarded-Port (=443)
+    locations:
+      - path: /api                            # segment-boundary prefix match
+        proxy_pass: "https://10.0.0.5:8443"
+      - path: /admin
+        return: 403
 
-[default]                                 # optional catch-all host
-[[default.locations]]
-proxy_pass = "http://127.0.0.1:9999"
+default:                                      # optional catch-all host
+  locations:
+    - proxy_pass: "http://127.0.0.1:9999"
 
-[service]                                 # optional reserved domain (proxy answers itself)
-name = "service.local"
-reserve_default = false
+service:                                      # optional reserved domain (proxy answers itself)
+  name: service.local
+  reserve_default: false
 ```
 
 Key points about the current schema:
 
-- **No `backend` field.** A domain with no `[[domains.locations]]` is valid but
+- **No `backend` field.** A domain with no `locations` is valid but
   answers `404` for every path (like nginx with no `location` block).
-- **No `[[domains.routes]]` / `path_prefix`.** Use `[[domains.locations]]` with
+- **No `routes` / `path_prefix`.** Use an entry under `locations` with
   `path` (defaults to `/`).
-- **No `[domains.backend_tls]` sub-table.** Upstream TLS is selected purely by
+- **No upstream-TLS sub-table.** Upstream TLS is selected purely by
   the `proxy_pass` URL scheme (`https://`). The old `verify`/`trusted_ca`/
   `server_name`/`client_cert`/`client_key` knobs were **removed entirely** — all
   `https://` backends now use `TlsClientConfig::default_http()` (system roots,
@@ -82,7 +81,7 @@ is the intended pre-deploy gate.
 ```sh
 CAUTERP_HTTPS_ADDR=127.0.0.1:8443 \
 CAUTERP_HTTP_ADDR=127.0.0.1:8080 \
-CAUTERP_CONFIG=config.toml \
+CAUTERP_CONFIG=config.yaml \
 CAUTERP_CERTS_DIR=certs \
 cargo run --release
 ```
@@ -133,7 +132,7 @@ Port 80 is a plain-HTTP 301 redirect to `https://` (same host, path, query).
 1. Resolve the request host (authority) → canonical lowercase, strip trailing
    `.` via `normalize_domain_name`.
 2. Look up the host in the `backends` map (`HashMap<domain, RouteConfig>`). If
-   not found, consult the `[default]` catch-all route, then the `[service]`
+   not found, consult the `default` catch-all route, then the `service`
    reserved-domain / `reserve_default` path. No match ⇒ `444` (close, empty
    body).
 3. Anti-smuggling invariant: if SNI and HTTP `Host`/authority are both present
@@ -148,13 +147,13 @@ Port 80 is a plain-HTTP 301 redirect to `https://` (same host, path, query).
 
 A TLS ClientHello with no SNI, or an SNI with no matching cert on disk, aborts
 the handshake — **no certificate is presented**, no default cert is sent. This
-is the core security property. The `[default]` config section opts *into* a
+is the core security property. The `default` config section opts *into* a
 catch-all cert instead. JA3/JA4/PeetPrint are logged for **every** connection,
 including rejected handshakes.
 
 ### Hot-reload (SIGHUP)
 
-`SIGHUP` (or `systemctl reload cauterp`) re-reads `config.toml` + every cert/key
+`SIGHUP` (or `systemctl reload cauterp`) re-reads `config.yaml` + every cert/key
 from disk and atomically swaps the in-memory maps via `ArcSwap`. The reload is
 **all-or-nothing**: if config parse OR any cert load fails, nothing is swapped
 and the old config/certs keep serving. This logic is in the SIGHUP handler in
@@ -205,7 +204,7 @@ are **not** hot-reloadable — they require a restart.
   of `src/main.rs` (config parse/validate/normalize) and `src/proxy.rs` (location
   matching, header stripping, `CountingBody` byte counting). There is no
   `tests/` integration directory and no test harness beyond `cargo test`.
-- Config tests use `Config::from_str(r#"..."#)` with inline TOML — this is the
+- Config tests use `Config::from_str(r#"..."#)` with inline YAML — this is the
   pattern for any new config-validation test. Cover both the happy path and the
   rejection (assert `.is_err()` or `.unwrap_err()`).
 - There are **no async/integration tests** that bind ports or exercise the TLS

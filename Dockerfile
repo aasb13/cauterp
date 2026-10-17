@@ -6,7 +6,7 @@
 # (or)      docker compose build
 # Run:      docker compose up -d        (see docker-compose.yml)
 # (or)      docker run --rm -p 443:8443 -p 80:8080 \
-#                 -v "$PWD/config.toml:/etc/cauterp/config.toml:ro" \
+#                 -v "$PWD/config.yaml:/etc/cauterp/config.yaml:ro" \
 #                 -v "$PWD/certs:/etc/cauterp/certs:ro" \
 #                 cauterp
 #

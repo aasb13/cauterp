@@ -12,8 +12,8 @@
 .DS_Store
 
 # --- Local config override (do not commit real secrets or local overrides) ---
-# config.toml is the committed example; keep a local copy out of the tree.
-/config.local.toml
+# config.yaml is the committed example; keep a local copy out of the tree.
+/config.local.yaml
 
 # --- Certificates & private keys ---
 # The default cert layout is certs/<domain>/{fullchain,privkey}.pem; never

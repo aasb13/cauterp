@@ -36,8 +36,8 @@ use rama::tls::fingerprint::{Ja3, Ja4, PeetPrint};
 ///
 /// `resolved_domain` is `Some(sni)` only when the SNI matches a configured
 /// domain. It is `None` for unknown/missing SNI — which, by default (no
-/// `[default]` section), are the connections failed closed by the cert
-/// resolver; with a `[default]` catch-all configured they are instead served
+/// `default` section), are the connections failed closed by the cert
+/// resolver; with a `default` catch-all configured they are instead served
 /// the default certificate. Either way `resolved_domain` records whether the
 /// SNI named a configured domain.
 pub fn log_fingerprint(
