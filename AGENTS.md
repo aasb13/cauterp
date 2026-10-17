@@ -158,8 +158,15 @@ from disk and atomically swaps the in-memory maps via `ArcSwap`. The reload is
 **all-or-nothing**: if config parse OR any cert load fails, nothing is swapped
 and the old config/certs keep serving. This logic is in the SIGHUP handler in
 `src/main.rs` (around the `signal` block after the server spawn). CLI-arg
-settings (listen addresses, log dir, certs dir, proxy-protocol mode, log format)
-are **not** hot-reloadable — they require a restart.
+settings (listen addresses, log dir, certs dir, proxy-protocol mode, log format,
+shutdown grace) are **not** hot-reloadable — they require a restart.
+
+A restart costs a short interruption whose length is the graceful drain
+(`--shutdown-grace-secs`, default 5s): the listener is closed for the whole
+drain. Streaming responses (a `/video/*.mp4` download was measured at 67s)
+hold a connection guard until the transfer ends or the grace expires, so the
+drain routinely runs to the full limit when a download is in flight. Keep the
+grace small; a restart with no long download in flight drains in milliseconds.
 
 ## Conventions and patterns
 
@@ -221,7 +228,10 @@ are **not** hot-reloadable — they require a restart.
   `cauterp` system user, seeds `/etc/cauterp/`, and installs the unit. It does
   **not** enable/start the service. The unit uses
   `AmbientCapabilities=CAP_NET_BIND_SERVICE` (no `setcap` on the binary), runs
-  as `User=cauterp`, and hardens with `ProtectSystem=strict` etc.
+  as `User=cauterp`, and hardens with `ProtectSystem=strict` etc. It sets
+  `RuntimeDirectory=cauterp` so `/run/cauterp/control.sock` is bindable —
+  `ProtectSystem=strict` would otherwise leave `/run` read-only and the daemon
+  silently starts without its control socket.
 - **Docker**: multi-stage `Dockerfile` (builder on `rust:1-bookworm`, runtime on
   `debian:bookworm-slim`, non-root `cauterp` user). Default internal ports
   8443/8080; `docker-compose.yml` maps host 443→8443, 80→8080.

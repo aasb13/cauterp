@@ -63,8 +63,11 @@ RUN apt-get update \
     && groupadd --system --gid 911 cauterp \
     && useradd --system --uid 911 --gid 911 --no-create-home --home-dir /nonexistent cauterp \
     # Runtime directories at the binary's default paths. config + certs are
-    # mounted read-only from the host; the log dir must be writable.
-    && install -d -o cauterp -g cauterp -m 0750 /etc/cauterp /etc/cauterp/certs /var/log/cauterp
+    # mounted read-only from the host; the log dir must be writable. /run/cauterp
+    # is where the default control socket (/run/cauterp/control.sock) binds —
+    # without it the daemon logs "failed to bind control socket" and runs
+    # without its admin channel.
+    && install -d -o cauterp -g cauterp -m 0750 /etc/cauterp /etc/cauterp/certs /var/log/cauterp /run/cauterp
 
 COPY --from=builder /cauterp /usr/local/bin/cauterp
 

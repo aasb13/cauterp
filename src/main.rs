@@ -566,6 +566,26 @@ struct Cli {
     #[arg(long, env = "CAUTERP_BODY_IDLE_TIMEOUT_SECS", default_value = "60")]
     body_idle_timeout_secs: u64,
 
+    /// Grace period (seconds) for graceful shutdown. On SIGTERM/SIGINT the
+    /// daemon stops accepting new connections and waits up to this long for
+    /// in-flight requests to finish before exiting.
+    ///
+    /// This must stay *small*. A response body being streamed to a client (a
+    /// large file or video download) holds its connection — and therefore a
+    /// shutdown guard — for the entire transfer, which for a big file can run
+    /// for minutes. Any such download in flight at shutdown time makes the
+    /// drain wait out this whole period, and because the listener is already
+    /// closed, that wait *is* downtime: new connections are refused for the
+    /// duration. With the previous hardcoded 30s, one active download turned
+    /// every restart into a 30-second outage. Downloads cut off at the
+    /// deadline are not lost — clients resume them with a range request.
+    ///
+    /// Default 5s (long enough for any normal request to finish; the observed
+    /// non-streaming request durations are single-digit milliseconds). Set to 0
+    /// to exit immediately without draining.
+    #[arg(long, env = "CAUTERP_SHUTDOWN_GRACE_SECS", default_value = "5")]
+    shutdown_grace_secs: u64,
+
     /// Validate config and certificates, then exit (do not bind or serve).
     /// Exits 0 if config + certs load cleanly, non-zero on any error. Useful
     /// for CI: catch a bad config before it reaches the box. The config file
@@ -1375,8 +1395,13 @@ async fn main() -> Result<(), BoxError> {
         "cauterp listening (https + http-redirect)",
     );
 
+    // Bounded graceful drain: stop accepting, give in-flight requests this
+    // long to finish, then exit. See `--shutdown-grace-secs` for why this is
+    // deliberately short — a streamed download would otherwise pin the drain
+    // (and the resulting downtime) to the full limit.
+    let shutdown_grace = Duration::from_secs(cli.shutdown_grace_secs);
     shutdown
-        .shutdown_with_limit(Duration::from_secs(30))
+        .shutdown_with_limit(shutdown_grace)
         .await
         .context("graceful shutdown")?;
     Ok(())

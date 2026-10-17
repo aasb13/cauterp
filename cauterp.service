@@ -64,6 +64,14 @@ ProtectSystem=strict
 ProtectHome=true
 ReadOnlyPaths=/etc/cauterp /usr/local/bin/cauterp
 ReadWritePaths=/var/log/cauterp
+# The control socket lives at /run/cauterp/control.sock. ProtectSystem=strict
+# makes /run read-only, so the daemon cannot create that directory itself and
+# logs "failed to bind control socket; continuing without it" on every start,
+# silently running without its admin channel. RuntimeDirectory has systemd
+# create it (owned by User/Group, 0750) before ExecStart and remove it on stop;
+# systemd-managed runtime dirs stay writable under ProtectSystem=strict.
+RuntimeDirectory=cauterp
+RuntimeDirectoryMode=0750
 
 # Restart on crash; back off so a tight failure loop doesn't hammer the system.
 Restart=on-failure

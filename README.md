@@ -386,6 +386,7 @@ overrides the default):
 | `CAUTERP_HTTP_ADDR` | `0.0.0.0:80` | plain-HTTP redirect listener bind address |
 | `RUST_LOG` | `info` | tracing filter (e.g. `warn`, `cauterp=debug`) |
 | `LOG_FORMAT` | *(human-readable)* | set to `json` for structured JSON logs |
+| `CAUTERP_SHUTDOWN_GRACE_SECS` | `5` | how long a restart/reload waits for in-flight requests; keep small — see "Restart window" |
 
 ## Running under systemd
 
@@ -417,7 +418,10 @@ no `setcap` on the binary — rebuilds don't lose the capability and `systemctl`
 ownership stays clean). Hardening: `NoNewPrivileges=true`,
 `ProtectSystem=strict`, `ProtectHome=true`,
 `ReadOnlyPaths=/etc/cauterp /usr/local/bin/cauterp`,
-`ReadWritePaths=/var/log/cauterp`. `Restart=on-failure` with `RestartSec=5`.
+`ReadWritePaths=/var/log/cauterp`, and `RuntimeDirectory=cauterp` (which is
+what makes `/run/cauterp/control.sock` bindable — `ProtectSystem=strict`
+leaves `/run` read-only, so without this the daemon runs with no control
+socket). `Restart=on-failure` with `RestartSec=5`.
 `LimitNOFILE=65536` raises the FD ceiling (a proxy under load can exhaust the
 default 1024, since each connection uses two FDs).
 
@@ -489,6 +493,26 @@ A **restart** is only needed for CLI-arg settings that are bound at startup
 sudo systemctl restart cauterp
 ```
 
+#### Restart window (`--shutdown-grace-secs`)
+
+Unlike a reload, a restart *is* a brief interruption: the daemon stops
+accepting, drains in-flight requests, then exits and the new process binds. So
+the restart window equals **how long the drain takes**, capped by
+`--shutdown-grace-secs` (default 5s).
+
+Keep that value small. A response body being streamed to a client — a large
+file or video download — holds its connection for the whole transfer, so a
+single download in flight at restart time makes the drain wait out the entire
+grace period, refusing new connections the whole time. Real traffic on this
+box has shown `/video/*.mp4` responses lasting **67 seconds**, which against
+the previous hardcoded 30s drained the full 30s on every restart. Downloads
+cut off at the deadline are not lost: clients resume them with a range
+request. Set `CAUTERP_SHUTDOWN_GRACE_SECS=0` to exit immediately.
+
+With no long downloads in flight the drain finishes in milliseconds, so most
+restarts are effectively instant. For anything routine (config, certs) prefer
+`systemctl reload`, which is genuinely zero-downtime.
+
 ### Hot-reload
 
 Sending SIGHUP to cauterp (or `systemctl reload cauterp`, which does the same
@@ -526,8 +550,8 @@ the certificate+key files on disk.
 
 **What requires a restart**: CLI-arg settings — listen addresses
 (`--https-addr`/`--http-addr`), log dir (`--log-dir`), certs dir
-(`--certs-dir`), proxy-protocol mode (`--proxy-protocol`), and log format
-(`LOG_FORMAT`).
+(`--certs-dir`), proxy-protocol mode (`--proxy-protocol`), log format
+(`LOG_FORMAT`), and the shutdown grace (`--shutdown-grace-secs`).
 
 ### Certificate expiry monitoring
 
