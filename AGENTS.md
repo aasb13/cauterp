@@ -101,7 +101,7 @@ src/tls.rs          CertStore: load per-domain certs, SNI resolution,
                     checking. ArcSwap-backed for hot-reload.
 src/proxy.rs        ProxyService: Host/SNI enforcement, request forwarding,
                     nginx-style location matching, X-Forwarded-* handling,
-                    WebSocket tunneling, access-log context, 444/502/504
+                    HTTP-upgrade tunneling, access-log context, 444/502/504
                     responses. Location/RouteConfig/Action types + their tests.
 src/fingerprint.rs  JA3/JA4/PeetPrint extraction from ClientHello + logging.
                     Single public function: log_fingerprint.
@@ -121,7 +121,7 @@ TcpListener(:443)
                  -> TlsAcceptorLayer   // terminate TLS; fail-closed on bad SNI
                       -> HttpServer
                            -> BodyLimitLayer + TimeoutBody
-                                -> UpgradeLayer (WebSocketMatcher)
+                                -> UpgradeLayer (HttpUpgradeMatcher)
                                      -> ProxyService   // Host/SNI check + forward
 ```
 
@@ -199,11 +199,14 @@ grace small; a restart with no long download in flight drains in milliseconds.
   (cheap, `Arc`-shared) and reused for the lifetime of the listener. This is the
   single most important throughput property — do not replace it with a
   per-request client.
-- **WebSocket tunneling is a raw byte tunnel**, not frame parsing. The
-  `UpgradeLayer` + `WebSocketMatcher` routes handshakes to `WsProxyResponder`
-  (forwards the handshake to the backend) and `WsTunnel` (bridges the two
-  upgraded streams with `tokio::io::copy_bidirectional`). The tunnel is below
-  the HTTP layer and is **not** subject to `body_idle_timeout`.
+- **HTTP-upgrade tunneling is a raw byte tunnel**, not frame parsing. The
+  `UpgradeLayer` + `HttpUpgradeMatcher` routes any h1 upgrade (`Connection:
+  upgrade` + any `Upgrade` token, e.g. WebSocket, `DERP`,
+  `tailscale-control-protocol`) and h2 WebSocket extended-CONNECT to
+  `UpgradeProxyResponder` (forwards the handshake to the backend) and
+  `UpgradeTunnel` (bridges the two upgraded streams with
+  `tokio::io::copy_bidirectional`). The tunnel is below the HTTP layer and is
+  **not** subject to `body_idle_timeout`.
 
 ## Testing approach
 
@@ -214,12 +217,15 @@ grace small; a restart with no long download in flight drains in milliseconds.
 - Config tests use `Config::from_str(r#"..."#)` with inline YAML — this is the
   pattern for any new config-validation test. Cover both the happy path and the
   rejection (assert `.is_err()` or `.unwrap_err()`).
-- There are **no async/integration tests** that bind ports or exercise the TLS
-  stack. Testing is purely synchronous logic: parsing, normalization, routing
-  selection, header manipulation. If you add a feature with runtime behavior,
-  consider whether a synchronous unit test of the decision function is
-  sufficient (the existing code favors extracting pure logic into testable
-  functions like `resolve_location`, `select_location`, `prefix_matches`).
+- Tests are otherwise **synchronous unit tests** — parsing, normalization,
+  routing selection, header manipulation — with one exception: the
+  upgrade-tunnel test in `src/proxy.rs` runs an `HttpServer` on an ephemeral
+  loopback port. The pooled-connection regression it guards (an upgraded
+  backend connection being handed to the next request) cannot be observed
+  synchronously. If you add a feature with runtime behavior, consider whether a
+  synchronous unit test of the decision function is sufficient (the existing
+  code favors extracting pure logic into testable functions like
+  `resolve_location`, `select_location`, `prefix_matches`).
 
 ## Deployment notes
 

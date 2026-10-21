@@ -49,20 +49,25 @@ ones, so probing traffic is visible.
   to the backend the same way (no whole-body buffering in memory). The access
   log is streaming-aware as a result — see "Logs" below for how `bytes` and
   `duration_ms` are computed for streams.
-- **WebSockets.** WebSocket connections (RFC 6455) are transparently tunneled
-  to the backend, not terminated. A handshake (`Upgrade: websocket` /
-  `Connection: upgrade` over HTTP/1.1, or the HTTP/2 extended-CONNECT with
-  `:protocol: websocket` per RFC 8441) is forwarded to the backend with the
-  same Host/SNI enforcement and `X-Forwarded-*` spoofing protection as a normal
-  request; once the backend returns `101 Switching Protocols` (HTTP/1.1) /
-  `200 OK` (HTTP/2), the two upgraded connections are bridged as a **raw byte
-  tunnel** with `tokio::io::copy_bidirectional`. No WebSocket frames are parsed
-  by cauterp, so every subprotocol, extension (e.g. `permessage-deflate`), and
-  the full frame format pass through untouched. The tunnel is symmetric and
-  ends when either side closes. A backend that refuses the upgrade (non-101/200
+- **Protocol upgrades (WebSocket, DERP, tailscale-control-protocol).** HTTP
+  protocol upgrades are transparently tunneled to the backend, not terminated.
+  Any genuine HTTP/1.1 upgrade — `Connection: upgrade` plus an `Upgrade:` token
+  — is forwarded to the backend with the same Host/SNI enforcement and
+  `X-Forwarded-*` spoofing protection as a normal request, and once the backend
+  answers `101 Switching Protocols`, the two connections are bridged as a **raw
+  byte tunnel** with `tokio::io::copy_bidirectional`. The HTTP/2
+  extended-CONNECT with `:protocol: websocket` (RFC 8441) is recognized too, and
+  its `200 OK` is handled. The token is not limited to `websocket`: this is what
+  makes a self-hosted [headscale](https://headscale.net/) work behind cauterp,
+  because Tailscale's control transport (`POST /ts2021` with `Upgrade:
+  tailscale-control-protocol`) and DERP relay (`GET /derp` with `Upgrade: DERP`)
+  are generic HTTP endpoints, not WebSocket-only ones. No frames are parsed by
+  cauterp, so every subprotocol, extension (e.g. `permessage-deflate`), and the
+  full wire format pass through untouched. The tunnel is symmetric and ends
+  when either side closes. A backend that refuses the upgrade (non-101/200
   response) has its response passed through to the client and no tunnel is set
   up. The tunnel itself is below the HTTP layer and is not subject to
-  `--body-idle-timeout-secs` (a long-lived idle WebSocket is expected; the
+  `--body-idle-timeout-secs` (a long-lived idle tunnel is expected; the
   backend's own idle/close timeouts govern it).
 - **Source IP.** The client IP used for `X-Real-IP` / `X-Forwarded-For` /
   the fingerprint and access logs is resolved per connection: it prefers the
@@ -318,8 +323,9 @@ HTTP/1.1 before forwarding, as for plain-HTTP backends). Verification is on
 against the system root store (no custom CA, no mTLS, no SNI override). If you
 need any of those knobs, the place to add them is `build_backend_client` in
 `src/proxy.rs` — they are a future enhancement, not currently configurable.
-WebSocket handshakes to an `https://` backend are tunneled the same way as for
-plain HTTP. HTTP/2 to the backend (h2 over TLS) is a future enhancement.
+Protocol upgrades (WebSocket, DERP, `tailscale-control-protocol`) to an
+`https://` backend are tunneled the same way as for plain HTTP. HTTP/2 to the
+backend (h2 over TLS) is a future enhancement.
 
 ## Certificate directory
 

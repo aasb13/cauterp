@@ -42,19 +42,21 @@ use pin_project_lite::pin_project;
 use rama::bytes::{Buf, Bytes};
 use rama::error::BoxError;
 use rama::error::extra::OpaqueError;
-use rama::extensions::ExtensionsRef;
+use rama::extensions::{Extensions, ExtensionsRef};
 use rama::http::body::{Frame, SizeHint};
 use rama::http::client::EasyHttpWebClient;
 use rama::http::fingerprint::AkamaiH2;
+use rama::http::headers::{Connection, HeaderMapExt as _};
 use rama::http::io::upgrade::{self, Upgraded};
 use rama::http::layer::timeout::TimeoutBody;
 use rama::http::layer::upgrade::{UpgradeLayer, UpgradeResponse};
 use rama::http::layer::version_adapter::adapt_request_version;
-use rama::http::ws::handshake::matcher::WebSocketMatcher;
+use rama::http::proto::h2::ext::Protocol;
 use rama::http::{
     Body, HeaderName, HeaderValue, Method, Request, Response, StatusCode, StreamingBody, Version,
     header,
 };
+use rama::matcher::Matcher;
 use rama::net::forwarded::Forwarded;
 use rama::net::stream::SocketInfo;
 use rama::rt::Executor;
@@ -514,25 +516,40 @@ pub fn build_backend_client(exec: Executor) -> Result<BackendClient, BoxError> {
 }
 
 // ---------------------------------------------------------------------------
-// WebSocket (RFC 6455) tunneling
+// HTTP protocol-upgrade tunneling
 // ---------------------------------------------------------------------------
 //
-// A reverse proxy must transparently tunnel WebSocket connections to the
-// backend, not terminate them. We do this with rama's `UpgradeLayer` + a
-// `WebSocketMatcher`: when a request is a WebSocket handshake (h1 `Upgrade:
-// websocket` / `Connection: upgrade`, or h2 extended-CONNECT with
-// `:protocol: websocket`) the layer routes it to our responder+handler instead
-// of the normal HTTP proxy path.
+// A reverse proxy must transparently tunnel HTTP protocol upgrades, not
+// terminate them. WebSocket (RFC 6455) is the best known one, but it is not the
+// only one, and the others are exactly what a self-hosted headscale serves:
+//
+//   - `POST /ts2021` with `Upgrade: tailscale-control-protocol` — the Tailscale
+//     control/noise transport;
+//   - `GET /derp` with `Upgrade: DERP` — the DERP relay transport.
+//
+// Both are ordinary HTTP/1.1 upgrades that end in `101 Switching Protocols`.
+// nginx fronts them with the generic `proxy_set_header Upgrade $http_upgrade`
+// recipe; a proxy that recognizes only WebSocket handshakes forwards the 101
+// to the client but never bridges the streams, so the noise handshake and the
+// DERP connection stall. cauterp therefore matches *any* h1 upgrade, not just
+// the WebSocket token.
+//
+// We do this with rama's `UpgradeLayer`: when a request is a genuine h1 upgrade
+// (`Connection: upgrade` + a non-empty `Upgrade` token) or an h2 WebSocket
+// extended-CONNECT (`:protocol: websocket`, RFC 8441) the layer routes it to our
+// responder+handler instead of the normal HTTP proxy path.
 //
 // The flow is:
 //
-//   1. **Responder** (`WsProxyResponder`) forwards the handshake request to
-//      the backend with the shared pooled client, exactly like a normal
-//      proxied request (same Host/SNI enforcement, same X-Forwarded-*, same
-//      request-body idle timeout). The backend either accepts the upgrade
+//   1. **Responder** (`UpgradeProxyResponder`) forwards the handshake request
+//      to the backend exactly like a normal proxied request (same Host/SNI
+//      enforcement, same X-Forwarded-*, same request-body idle timeout), except
+//      that it uses a dedicated non-pooled client: the connection becomes the
+//      tunnel after `101`, so it must never be returned to the shared pool (see
+//      `upgrade_proxy_layer`). The backend either accepts the upgrade
 //      (`101 Switching Protocols` over h1, `200 OK` over h2 extended-CONNECT)
 //      or refuses it. We return the backend's response verbatim as the
-//      `UpgradeResponse` (so the client gets the backend's
+//      `UpgradeResponse` (so the client gets the backend's `Upgrade` /
 //      `Sec-WebSocket-Accept` etc.), carrying the original request so the
 //      `UpgradeLayer` can `handle_upgrade` it to obtain the client-side
 //      upgraded stream. The backend response (which carries its own
@@ -541,36 +558,78 @@ pub fn build_backend_client(exec: Executor) -> Result<BackendClient, BoxError> {
 //      client), the handler runs later (once the HTTP layer has completed the
 //      client-side upgrade).
 //
-//   2. **Handler** (`WsTunnel`) awaits `handle_upgrade` on *both* sides — the
-//      client `Upgraded` (passed in by the layer) and the backend `Upgraded`
-//      (from the backend response) — then bridges them with
+//   2. **Handler** (`UpgradeTunnel`) awaits `handle_upgrade` on *both* sides —
+//      the client `Upgraded` (passed in by the layer) and the backend
+//      `Upgraded` (from the backend response) — then bridges them with
 //      `tokio::io::copy_bidirectional`. This is a **raw byte tunnel**: we do
-//      NOT parse WebSocket frames, so every subprotocol, extension
-//      (permessage-deflate), and the entire frame format pass through
-//      untouched. The tunnel is symmetric and ends when either side closes
-//      or errors.
+//      NOT parse WebSocket frames (or DERP/noise frames), so every subprotocol,
+//      extension (permessage-deflate), and the entire wire format pass through
+//      untouched. The tunnel is symmetric and ends when either side closes or
+//      errors.
 //
-// Because the handshake reuses `serve_inner`, a WebSocket connection is subject
+// Because the handshake reuses `serve_inner`, an upgraded connection is subject
 // to the same Host/SNI enforcement and X-Forwarded-* spoofing protection as a
 // normal request. The tunnel itself is below the HTTP layer and is NOT subject
-// to `body_idle_timeout` (a long-lived idle WebSocket is expected and must not
-// be killed; that's the backend's responsibility).
+// to `body_idle_timeout` (a long-lived idle tunnel is expected and must not be
+// killed; that's the backend's responsibility).
 
-/// Build a service that transparently tunnels WebSocket handshakes to the
-/// backend, layered over `inner` (the normal HTTP reverse-proxy service, which
-/// is the fallthrough for non-WebSocket requests). Non-WebSocket requests are
-/// served by `inner` unchanged.
+/// Matcher for requests that ask the server to switch protocols.
 ///
-/// `proxy` is the raw [`ProxyService`] used by the WebSocket responder/handler
+/// HTTP/1.1: any `Upgrade` token with `Connection: upgrade` is a genuine
+/// upgrade (RFC 7230 §6.7). The token is deliberately *not* restricted to
+/// `websocket` — headscale/tailscale use `tailscale-control-protocol` and
+/// `DERP` on otherwise ordinary HTTP/1.1 requests.
+///
+/// HTTP/2: the only upgrade expressible on the wire is the WebSocket extended
+/// CONNECT with `:protocol: websocket` (RFC 8441); h2 forbids the h1
+/// `Upgrade`/`Connection` headers.
+#[derive(Clone, Copy, Debug)]
+struct HttpUpgradeMatcher;
+
+impl Matcher<Request> for HttpUpgradeMatcher {
+    fn matches(&self, _ext: Option<&Extensions>, req: &Request) -> bool {
+        match req.version() {
+            Version::HTTP_11 => {
+                let connection_upgrade = req
+                    .headers()
+                    .typed_get::<Connection>()
+                    .is_some_and(|connection| connection.contains_upgrade());
+                let has_upgrade_token = req
+                    .headers()
+                    .get(header::UPGRADE)
+                    .and_then(|value| value.to_str().ok())
+                    .is_some_and(|value| !value.trim().is_empty());
+                connection_upgrade && has_upgrade_token
+            }
+            Version::HTTP_2 => {
+                req.method() == Method::CONNECT
+                    && req
+                        .extensions()
+                        .get_ref::<Protocol>()
+                        .is_some_and(|protocol| {
+                            protocol.as_str().trim().eq_ignore_ascii_case("websocket")
+                        })
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Build a service that transparently tunnels HTTP protocol upgrades to the
+/// backend, layered over `inner` (the normal HTTP reverse-proxy service, which
+/// is the fallthrough for non-upgrade requests). Requests that are not upgrades
+/// are served by `inner` unchanged.
+///
+/// `proxy` is the raw [`ProxyService`] used by the upgrade responder/handler
 /// to forward the handshake to the backend (it calls `serve_inner` directly,
-/// bypassing any body-limit layer that may wrap `inner` — a WebSocket handshake
+/// bypassing any body-limit layer that may wrap `inner` — an upgrade handshake
 /// has no body, so the body limit is irrelevant for it). `exec` is required so
 /// the upgrade handler runs on the graceful executor (in-flight tunnels
 /// complete during shutdown).
 ///
 /// Returns the [`UpgradeService`] (the layer *applied* to `inner`), ready to
 /// hand to `HttpServer::auto`.
-pub fn websocket_upgrade_service<S>(
+pub fn upgrade_proxy_service<S>(
     exec: Executor,
     proxy: ProxyService,
     inner: S,
@@ -578,50 +637,66 @@ pub fn websocket_upgrade_service<S>(
 where
     S: Service<Request, Output = Response, Error = Infallible> + Clone + Send + Sync + 'static,
 {
-    websocket_upgrade_layer(exec, proxy).into_layer(inner)
+    upgrade_proxy_layer(exec, proxy).into_layer(inner)
 }
 
-/// Build the `UpgradeLayer` that transparently tunnels WebSocket handshakes to
-/// the backend. Non-WebSocket requests fall through to whatever service the
-/// layer is later applied to (via [`Layer::into_layer`]).
+/// Build the `UpgradeLayer` that transparently tunnels HTTP protocol upgrades
+/// (WebSocket and generic h1 upgrades such as DERP and
+/// `tailscale-control-protocol`) to the backend. Non-upgrade requests fall
+/// through to whatever service the layer is later applied to (via
+/// [`Layer::into_layer`]).
 ///
-/// `proxy` is the raw [`ProxyService`] used by the WebSocket responder/handler
+/// `proxy` is the raw [`ProxyService`] used by the upgrade responder/handler
 /// to forward the handshake to the backend (it calls `serve_inner` directly,
-/// bypassing any body-limit layer — a WS handshake has no body). `exec` is
+/// bypassing any body-limit layer — an upgrade handshake has no body). `exec` is
 /// required so the upgrade handler runs on the graceful executor (in-flight
 /// tunnels complete during shutdown).
-pub fn websocket_upgrade_layer(exec: Executor, proxy: ProxyService) -> UpgradeLayer<Response> {
+pub fn upgrade_proxy_layer(exec: Executor, proxy: ProxyService) -> UpgradeLayer<Response> {
+    // Upgrades must NOT go through the shared pooled client. A `101` hands the
+    // backend connection to `OnUpgrade` and out of the HTTP stack, but the pool
+    // still tracks that connection as healthy and offers it to the next
+    // request, which then fails with `502`. A non-pooled client opens a fresh
+    // backend connection per upgrade and drops it with the tunnel — exactly the
+    // lifetime an upgrade has. Handshakes are rare compared to proxied
+    // requests, so giving up keepalive for them costs nothing.
+    let upgrade_client: BackendClient =
+        EasyHttpWebClient::default_with_executor(exec.clone()).boxed();
     UpgradeLayer::new_dropping_errors(
         exec,
-        // Match WebSocket handshakes (h1 Upgrade + h2 extended-CONNECT). Any
-        // other request falls through to the inner proxy service.
-        WebSocketMatcher::new(),
+        // Match every HTTP upgrade (h1 arbitrary token + h2 WebSocket
+        // extended-CONNECT). Any other request falls through to the inner
+        // proxy service.
+        HttpUpgradeMatcher,
         // Responder: forward the handshake to the backend, return its 101/200.
-        WsProxyResponder {
+        UpgradeProxyResponder {
             proxy: proxy.clone(),
+            client: upgrade_client,
         },
         // Handler: bridge the two upgraded streams byte-for-byte.
-        WsTunnel { _proxy: proxy },
+        UpgradeTunnel { _proxy: proxy },
     )
 }
 
-/// Responder for the `UpgradeLayer`: forwards a WebSocket handshake request
-/// to the backend and returns the backend's switching-protocols response.
+/// Responder for the `UpgradeLayer`: forwards an upgrade handshake request to
+/// the backend and returns the backend's switching-protocols response.
 ///
 /// Reuses [`ProxyService`] (cloned — it's all `Arc` handles, cheap) so the
 /// handshake gets the same Host/SNI enforcement, X-Forwarded-* spoofing
 /// protection, and request-body idle timeout as a normal request. The backend
 /// response (carrying its own `OnUpgrade` extension for the backend-side
 /// upgrade) is returned as the `UpgradeResponse`; we clone the backend
-/// `OnUpgrade` into [`UpgradeResponse::extensions`] so the [`WsTunnel`]
+/// `OnUpgrade` into [`UpgradeResponse::extensions`] so the [`UpgradeTunnel`]
 /// handler — which only receives the client-side `Upgraded` — can find it
 /// there and `await` it to obtain the backend-side `Upgraded`.
 #[derive(Clone)]
-struct WsProxyResponder {
+struct UpgradeProxyResponder {
     proxy: ProxyService,
+    /// Dedicated non-pooled client for the handshake (see
+    /// [`upgrade_proxy_layer`] for why the shared pool must not see a `101`).
+    client: BackendClient,
 }
 
-impl Service<Request> for WsProxyResponder {
+impl Service<Request> for UpgradeProxyResponder {
     type Output = UpgradeResponse<Request, Response>;
     type Error = Response;
 
@@ -631,20 +706,22 @@ impl Service<Request> for WsProxyResponder {
         // get the client-side `Upgraded`). We clone the client `OnUpgrade`
         // (it's `Arc`-backed, so the clone shares the same underlying future)
         // before forwarding, then rebuild a minimal request carrying it to
-        // return. The handshake body is empty (RFC 6455), so an empty body is
-        // correct.
+        // return. An upgrade handshake carries no request body (RFC 6455 for
+        // WebSockets; tailscale/DERP send `Content-Length: 0`), so an empty
+        // body is correct.
         let client_on_upgrade = req.extensions().get_ref::<upgrade::OnUpgrade>().cloned();
 
-        // Reuse the shared backend client + request rewriting. `serve_inner`
-        // does the Host/SNI check, route selection, X-Forwarded-* headers, and
-        // the request-body idle timeout — everything a normal proxied request
-        // gets. We call it directly (bypassing the access-log body wrapping,
-        // which is meaningless for an upgrade: there is no HTTP body to count).
-        let (resp, _access) = self.proxy.serve_inner(req).await;
+        // Reuse the proxy's routing + request rewriting with the dedicated
+        // non-pooled client. `serve_inner_with` does the Host/SNI check, route
+        // selection, X-Forwarded-* headers, and the request-body idle timeout —
+        // everything a normal proxied request gets. We call it directly
+        // (bypassing the access-log body wrapping, which is meaningless for an
+        // upgrade: there is no HTTP body to count).
+        let (resp, _access) = self.proxy.serve_inner_with(req, &self.client).await;
 
         // Validate the backend agreed to upgrade. h1: 101 Switching Protocols.
         // h2 extended-CONNECT: 200 OK (RFC 8441 §4.3). Anything else means the
-        // backend refused (or isn't a WebSocket server): pass the response
+        // backend refused (or is not an upgrade endpoint): pass the response
         // through to the client as-is via `Err` (the `UpgradeService`'s
         // `Err(e) => Ok(e)` arm returns it to the client without invoking the
         // handler, so no tunnel is set up).
@@ -655,7 +732,7 @@ impl Service<Request> for WsProxyResponder {
             tracing::warn!(
                 status = status.as_u16(),
                 version = ?resp.version(),
-                "backend refused websocket upgrade; passing response through",
+                "backend refused protocol upgrade; passing response through",
             );
             return Err(resp);
         }
@@ -699,14 +776,14 @@ impl Service<Request> for WsProxyResponder {
 /// this `Upgraded`'s extensions — so we extract it here, `await` it to get the
 /// backend-side `Upgraded`, and copy bytes both ways until either side closes.
 #[derive(Clone)]
-struct WsTunnel {
+struct UpgradeTunnel {
     /// Kept for potential future use (e.g. logging); not needed for the raw
     /// tunnel itself, which works purely on the two `Upgraded` streams.
     #[allow(dead_code)]
     _proxy: ProxyService,
 }
 
-impl Service<Upgraded> for WsTunnel {
+impl Service<Upgraded> for UpgradeTunnel {
     type Output = ();
     type Error = BoxError;
 
@@ -721,31 +798,32 @@ impl Service<Upgraded> for WsTunnel {
             .get_ref::<upgrade::OnUpgrade>()
             .cloned()
             .ok_or_else(|| {
-                BoxError::from_static_str("websocket tunnel: missing backend OnUpgrade")
+                BoxError::from_static_str("upgrade tunnel: missing backend OnUpgrade")
             })?;
         let mut backend = backend_on_upgrade
             .await
             .map_err(|e| BoxError::from(format!("backend upgrade failed: {e}")))?;
 
-        // Raw bidirectional byte tunnel. We do NOT parse WebSocket frames —
-        // this preserves every subprotocol, extension (permessage-deflate), and
-        // the entire frame format, untouched. The copy ends when either side
-        // half-closes or errors (a WebSocket Close frame, a TCP reset, etc.),
-        // at which point both streams are dropped and the connections close.
-        tracing::debug!("websocket tunnel established");
+        // Raw bidirectional byte tunnel. We do NOT parse WebSocket (or DERP /
+        // noise) frames — this preserves every subprotocol, extension
+        // (permessage-deflate), and the entire wire format, untouched. The copy
+        // ends when either side half-closes or errors (a WebSocket Close frame,
+        // a TCP reset, etc.), at which point both streams are dropped and the
+        // connections close.
+        tracing::debug!("upgrade tunnel established");
         match tokio::io::copy_bidirectional(&mut client, &mut backend).await {
             Ok((c2b, b2c)) => {
                 tracing::debug!(
                     client_to_backend_bytes = c2b,
                     backend_to_client_bytes = b2c,
-                    "websocket tunnel closed",
+                    "upgrade tunnel closed",
                 );
             }
             Err(e) => {
                 // An error here is expected on a normal close (the peer may
                 // reset the connection rather than half-close cleanly). Log at
                 // debug, not error — this is normal tunnel teardown.
-                tracing::debug!(error = %e, "websocket tunnel closed (io error)");
+                tracing::debug!(error = %e, "upgrade tunnel closed (io error)");
             }
         }
         Ok(())
@@ -898,6 +976,21 @@ impl ProxyService {
     /// (444) return `(close_444(), None)` and are logged at WARN here rather than
     /// producing an access-log entry.
     async fn serve_inner(&self, req: Request) -> (Response, Option<AccessInfo>) {
+        self.serve_inner_with(req, &self.client).await
+    }
+
+    /// [`Self::serve_inner`] with an explicit backend client.
+    ///
+    /// Upgrade handshakes pass a dedicated **non-pooled** client: a `101`
+    /// detaches the backend connection from the HTTP stack, but the shared pool
+    /// would still hand that dead connection to the next request (a `502`). The
+    /// non-pooled client keeps the upgraded connection out of the pool. See
+    /// [`upgrade_proxy_layer`].
+    async fn serve_inner_with(
+        &self,
+        req: Request,
+        client: &BackendClient,
+    ) -> (Response, Option<AccessInfo>) {
         // SNI as negotiated by the TLS handshake. The acceptor stored the parsed
         // ClientHello into `SecureTransport` (see `with_store_client_hello` in
         // main.rs), which rama propagates onto the request's extensions.
@@ -1224,7 +1317,7 @@ impl ProxyService {
         // body is then streamed back to the client and is itself capped by an
         // idle timeout (below) so a backend that trickles the body can't hold
         // the client connection open either.
-        match tokio::time::timeout(self.backend_timeout, self.client.serve(req)).await {
+        match tokio::time::timeout(self.backend_timeout, client.serve(req)).await {
             Ok(Ok(mut resp)) => {
                 // Strip hop-by-hop headers (RFC 7230 §6.1) the backend may have
                 // sent: `Connection`, `Keep-Alive`, `Proxy-*`, `TE`, `Trailer`,
@@ -1500,6 +1593,83 @@ mod tests {
             forward_host: false,
             forward_port: false,
         }
+    }
+
+    /// Build a request with the given method, version, and headers.
+    fn request_with(method: Method, version: Version, headers: &[(&str, &str)]) -> Request {
+        let mut builder = Request::builder().method(method).uri("/").version(version);
+        for (name, value) in headers {
+            builder = builder.header(*name, *value);
+        }
+        builder.body(Body::empty()).expect("request")
+    }
+
+    // --- HttpUpgradeMatcher: which requests get a byte tunnel ------------------
+
+    #[test]
+    fn upgrade_matcher_matches_h1_websocket() {
+        let req = request_with(
+            Method::GET,
+            Version::HTTP_11,
+            &[("connection", "Upgrade"), ("upgrade", "websocket")],
+        );
+        assert!(HttpUpgradeMatcher.matches(None, &req));
+    }
+
+    #[test]
+    fn upgrade_matcher_matches_headscale_upgrades() {
+        // Tailscale control transport: POST /ts2021, non-WebSocket token.
+        let control = request_with(
+            Method::POST,
+            Version::HTTP_11,
+            &[
+                ("connection", "upgrade"),
+                ("upgrade", "tailscale-control-protocol"),
+            ],
+        );
+        assert!(HttpUpgradeMatcher.matches(None, &control));
+
+        // DERP relay: GET /derp, non-WebSocket token.
+        let derp = request_with(
+            Method::GET,
+            Version::HTTP_11,
+            &[("connection", "Upgrade"), ("upgrade", "DERP")],
+        );
+        assert!(HttpUpgradeMatcher.matches(None, &derp));
+    }
+
+    #[test]
+    fn upgrade_matcher_requires_connection_upgrade_and_a_token() {
+        let no_connection =
+            request_with(Method::GET, Version::HTTP_11, &[("upgrade", "websocket")]);
+        assert!(!HttpUpgradeMatcher.matches(None, &no_connection));
+
+        let keep_alive_only = request_with(
+            Method::GET,
+            Version::HTTP_11,
+            &[("connection", "keep-alive"), ("upgrade", "websocket")],
+        );
+        assert!(!HttpUpgradeMatcher.matches(None, &keep_alive_only));
+
+        let empty_token = request_with(
+            Method::GET,
+            Version::HTTP_11,
+            &[("connection", "upgrade"), ("upgrade", "  ")],
+        );
+        assert!(!HttpUpgradeMatcher.matches(None, &empty_token));
+
+        let plain = request_with(Method::GET, Version::HTTP_11, &[]);
+        assert!(!HttpUpgradeMatcher.matches(None, &plain));
+    }
+
+    #[test]
+    fn upgrade_matcher_matches_h2_websocket_extended_connect() {
+        let req = request_with(Method::CONNECT, Version::HTTP_2, &[]);
+        req.extensions().insert(Protocol::from_static("websocket"));
+        assert!(HttpUpgradeMatcher.matches(None, &req));
+
+        let plain_h2 = request_with(Method::GET, Version::HTTP_2, &[]);
+        assert!(!HttpUpgradeMatcher.matches(None, &plain_h2));
     }
 
     // --- reserved_response (the service placeholder) ----------------------------
@@ -2027,5 +2197,122 @@ mod tests {
         });
         let _ = counting.collect().await;
         assert_eq!(*received.lock().unwrap(), Some(9));
+    }
+
+    // --- upgrade tunnel: real sockets, because the failure mode is a dead
+    // pooled connection and no synchronous assertion can see that ------------
+
+    /// A non-WebSocket h1 upgrade (the shape headscale serves for DERP and the
+    /// tailscale control protocol) is forwarded to the backend, its `101` is
+    /// returned to the client, and raw bytes are tunneled both ways.
+    ///
+    /// Runs over real sockets on purpose: the bug this guards against is the
+    /// shared connection pool handing the *upgraded* backend connection to the
+    /// next request (a `502`), which only shows up when a second request is
+    /// actually made.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn upgrade_tunnel_bridges_non_websocket_upgrade_and_pool_survives() {
+        use rama::http::server::HttpServer;
+        use rama::tcp::server::TcpListener;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend_addr = backend.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (mut conn, _) = backend.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let mut head = Vec::new();
+                    let mut byte = [0u8; 1];
+                    while !head.ends_with(b"\r\n\r\n") {
+                        if conn.read_exact(&mut byte).await.is_err() {
+                            return;
+                        }
+                        head.push(byte[0]);
+                    }
+                    let head = String::from_utf8_lossy(&head).to_ascii_lowercase();
+                    if head.contains("upgrade: derp") {
+                        conn.write_all(
+                            b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: DERP\r\n\r\n",
+                        )
+                        .await
+                        .unwrap();
+                        let mut payload = [0u8; 4];
+                        conn.read_exact(&mut payload).await.unwrap();
+                        assert_eq!(&payload, b"ping");
+                        conn.write_all(b"pong").await.unwrap();
+                        conn.flush().await.unwrap();
+                        let mut sink = [0u8; 64];
+                        while let Ok(n) = conn.read(&mut sink).await {
+                            if n == 0 {
+                                break;
+                            }
+                        }
+                    } else {
+                        conn.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                            .await
+                            .unwrap();
+                        conn.flush().await.unwrap();
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                });
+            }
+        });
+
+        let exec = Executor::default();
+        let mut routes = HashMap::new();
+        routes.insert(
+            "test.local".to_string(),
+            rc_proxy(&[("/", &format!("http://{backend_addr}"))]),
+        );
+        let proxy_svc = ProxyService::new(
+            Arc::new(BackendMap::new(Arc::new(routes))),
+            Arc::new(ArcSwap::from_pointee(None)),
+            Arc::new(ArcSwap::from_pointee(None)),
+            build_backend_client(exec.clone()).expect("backend client"),
+            Duration::from_secs(5),
+            Duration::from_secs(60),
+        );
+        let svc = upgrade_proxy_service(exec.clone(), proxy_svc.clone(), proxy_svc);
+        let listener = TcpListener::bind_address("127.0.0.1:0", exec.clone())
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = listener.serve(HttpServer::auto(exec).service(svc)).await;
+        });
+
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        client
+            .write_all(b"GET /derp HTTP/1.1\r\nHost: test.local\r\nConnection: Upgrade\r\nUpgrade: DERP\r\n\r\n")
+            .await
+            .unwrap();
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            client.read_exact(&mut byte).await.unwrap();
+            head.push(byte[0]);
+        }
+        assert!(String::from_utf8_lossy(&head).starts_with("HTTP/1.1 101"));
+        client.write_all(b"ping").await.unwrap();
+        let mut payload = [0u8; 4];
+        client.read_exact(&mut payload).await.unwrap();
+        assert_eq!(&payload, b"pong");
+        drop(client);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        // The upgrade must not poison the shared pool for subsequent requests.
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        client
+            .write_all(b"GET /probe HTTP/1.1\r\nHost: test.local\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut resp = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), client.read_to_end(&mut resp))
+            .await
+            .expect("normal request after upgrade timed out")
+            .unwrap();
+        let resp = String::from_utf8_lossy(&resp);
+        assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
     }
 }

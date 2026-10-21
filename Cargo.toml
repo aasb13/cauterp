@@ -10,14 +10,11 @@ license = "MIT OR Apache-2.0"
 # Core framework. `rustls` pulls in rama-tls + rama-tls-rustls (TLS termination,
 # SNI, ClientHello peeking, JA3/JA4 fingerprinting). `aws-lc` is the default
 # crypto provider for rustls. `http-full` enables rama's HTTP server + client
-# (HttpServer, EasyHttpWebClient), the TCP listener, SocketInfo, graceful shutdown.
-# `haproxy` enables PROXY-protocol parsing. `ws` enables rama-ws, which gives us
-# the `WebSocketMatcher` (detects an h1 `Upgrade: websocket` / h2 `:protocol
-# websocket` CONNECT handshake) used by the WebSocket upgrade layer — we bridge
-# the upgraded streams as a raw byte tunnel (no frame parsing), so the rest of
-# rama-ws (Message, AsyncWebSocket) isn't pulled in, but the crate feature is
-# the gate for `WebSocketMatcher`.
-rama = { version = "0.3", features = ["rustls", "aws-lc", "http-full", "haproxy", "ws"] }
+# (HttpServer, EasyHttpWebClient), the TCP listener, SocketInfo, graceful
+# shutdown. `haproxy` enables PROXY-protocol parsing. The upgrade tunnel matches
+# handshakes itself (`HttpUpgradeMatcher` in proxy.rs) and bridges the two
+# streams as raw bytes, so rama-ws (the `ws` feature) is not needed.
+rama = { version = "0.3", features = ["rustls", "aws-lc", "http-full", "haproxy"] }
 
 # Async runtime. rama is built on tokio; we need the multi-thread runtime plus
 # signal handling for graceful shutdown on SIGTERM/SIGINT.

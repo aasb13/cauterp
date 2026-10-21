@@ -11,7 +11,7 @@
 //!        -> service_fn (fingerprint)   // log JA3/JA4 + SNI + src IP
 //!             -> TlsAcceptorLayer      // terminate TLS; fail closed on bad SNI
 //!                  -> HttpServer
-//!                       -> UpgradeLayer   // WebSocket handshakes -> raw byte tunnel
+//!                       -> UpgradeLayer   // HTTP upgrades -> raw byte tunnel
 //!                            -> ProxyService  // Host/SNI check + forward to backend
 //! ```
 //!
@@ -1224,16 +1224,17 @@ async fn main() -> Result<(), BoxError> {
         // `Service<Request, Output = Response>` bound. `0` = unlimited.
         let body_limited =
             (BodyLimitLayer::new(max_request_body_bytes),).into_layer(proxy_svc.clone());
-        // Layer a WebSocket upgrade tunnel *under* the HTTP server: requests
-        // that are WebSocket handshakes (h1 `Upgrade: websocket` / h2
-        // extended-CONNECT) are routed to the upgrade responder+handler, which
-        // forwards the handshake to the backend (using the raw `proxy_svc`,
-        // bypassing the body limit — a WS handshake has no body) and then
-        // bridges the two upgraded streams as a raw byte tunnel. Non-WebSocket
-        // requests fall through to the body-limited proxy service. The handler
-        // runs on the graceful executor so in-flight tunnels complete during
-        // shutdown. See `proxy::websocket_upgrade_layer`.
-        let proxy_svc = proxy::websocket_upgrade_service(exec.clone(), proxy_svc, body_limited);
+        // Layer a protocol-upgrade tunnel *under* the HTTP server: requests
+        // that ask for an HTTP upgrade (h1 `Connection: upgrade` with any
+        // `Upgrade` token — WebSocket, DERP, tailscale-control-protocol — or
+        // the h2 WebSocket extended-CONNECT) are routed to the upgrade
+        // responder+handler, which forwards the handshake to the backend
+        // (using the raw `proxy_svc`, bypassing the body limit — an upgrade
+        // handshake has no body) and then bridges the two upgraded streams as
+        // a raw byte tunnel. Other requests fall through to the body-limited
+        // proxy service. The handler runs on the graceful executor so in-flight
+        // tunnels complete during shutdown. See `proxy::upgrade_proxy_layer`.
+        let proxy_svc = proxy::upgrade_proxy_service(exec.clone(), proxy_svc, body_limited);
         let http_svc = HttpServer::auto(exec.clone()).service(proxy_svc);
 
         // Terminate TLS, and store the parsed ClientHello so the proxy service can
