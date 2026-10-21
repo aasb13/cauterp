@@ -891,8 +891,15 @@ impl ProxyService {
     /// only a stalled one. Re-boxed into `Body` so the request/response body
     /// type is unchanged for the surrounding HTTP stack (which requires
     /// `Output = Response<Body>`).
+    ///
+    /// A body that is already complete is returned untouched: it cannot
+    /// stall, and `TimeoutBody` forwards neither `size_hint` nor
+    /// `is_end_stream`, so wrapping one would erase the "exactly zero bytes"
+    /// framing hint and make the h1 codec fall back to
+    /// `Transfer-Encoding: chunked` — a `0\r\n\r\n` terminator written to a
+    /// backend that had nothing to read.
     fn idle_timeout_body(&self, body: Body) -> Body {
-        if self.body_idle_timeout > Duration::ZERO {
+        if self.body_idle_timeout > Duration::ZERO && !body.is_end_stream() {
             Body::new(TimeoutBody::new(self.body_idle_timeout, body))
         } else {
             body
@@ -1307,6 +1314,16 @@ impl ProxyService {
         // interrupted — only a stalled one. Re-boxed into `Body` so the
         // downstream client sees the same `Request<Body>` type. (The hard size
         // cap is applied earlier, as a `BodyLimitLayer` around this service.)
+        //
+        // A request that is safe to send twice can be replayed, so keep its
+        // parts: if the pooled connection turns out to be one the backend
+        // closed while it sat idle, the request is retried once on a fresh
+        // connection instead of surfacing a `502`. Only idempotent methods
+        // qualify — replaying a POST could duplicate a side effect at the
+        // backend — and only when the body is already complete, since a
+        // partially consumed stream cannot be sent again.
+        let replay =
+            (req.body().is_end_stream() && is_idempotent(req.method())).then(|| req.clone_parts());
         let req = req.map(|b| self.idle_timeout_body(b));
 
         // Reuse the shared, pooled client (keepalive across requests) and cap
@@ -1317,7 +1334,21 @@ impl ProxyService {
         // body is then streamed back to the client and is itself capped by an
         // idle timeout (below) so a backend that trickles the body can't hold
         // the client connection open either.
-        match tokio::time::timeout(self.backend_timeout, client.serve(req)).await {
+        let mut result = tokio::time::timeout(self.backend_timeout, client.serve(req)).await;
+        if let Ok(Err(err)) = &result
+            && let Some(parts) = replay
+            && is_stale_connection_error(err)
+        {
+            tracing::debug!(
+                %domain,
+                %backend,
+                "pooled backend connection was closed; retrying on a fresh connection",
+            );
+            let retry = Request::from_parts(parts, Body::empty());
+            result = tokio::time::timeout(self.backend_timeout, client.serve(retry)).await;
+        }
+
+        match result {
             Ok(Ok(mut resp)) => {
                 // Strip hop-by-hop headers (RFC 7230 §6.1) the backend may have
                 // sent: `Connection`, `Keep-Alive`, `Proxy-*`, `TE`, `Trailer`,
@@ -1434,6 +1465,61 @@ fn gateway_timeout() -> Response {
         .header(header::CONNECTION, "close")
         .body(Body::empty())
         .unwrap_or_else(|_| Response::new(Body::empty()))
+}
+
+/// Whether replaying a request with this method is safe.
+///
+/// RFC 9110 §9.2.2: `GET`, `HEAD`, `OPTIONS`, and `TRACE` are idempotent, and
+/// `PUT`/`DELETE` are idempotent by definition but are excluded here because
+/// their bodies are never replayed (see the caller). Everything else — notably
+/// `POST`, which is what most control-plane mutations use — must be forwarded
+/// exactly once.
+fn is_idempotent(method: &Method) -> bool {
+    matches!(
+        *method,
+        Method::GET | Method::HEAD | Method::OPTIONS | Method::TRACE
+    )
+}
+
+/// Whether a backend error is the signature of reusing a pooled connection
+/// the backend had already closed.
+///
+/// The pool cannot know a connection died while it sat idle — the FIN (or
+/// RST) is only observed when the next request is written to it, and by then
+/// the request is lost. Depending on which side wins the race, the h1 client
+/// reports one of:
+///
+///   - `ChannelClosed`: the connection task is already gone;
+///   - `IncompleteMessage`: EOF before the response head;
+///   - `Io` with `ConnectionReset` / `BrokenPipe` / `UnexpectedEof`: the write
+///     to the dead socket failed.
+///
+/// All three mean the request never reached the backend, so replaying it on a
+/// fresh connection is safe. Anything else (a timeout, a parse error, a body
+/// error) is a real backend problem and must surface as a `502`/`504` rather
+/// than being silently retried.
+///
+/// Matched on rama's error kinds and the underlying `io::ErrorKind` rather
+/// than the rendered message, which the crate documents as unspecified.
+fn is_stale_connection_error(err: &OpaqueError) -> bool {
+    fn matches(err: &(dyn std::error::Error + 'static)) -> bool {
+        if let Some(err) = err.downcast_ref::<rama::http::core::Error>()
+            && (err.is_closed() || err.is_incomplete_message())
+        {
+            return true;
+        }
+        if let Some(err) = err.downcast_ref::<std::io::Error>() {
+            return matches!(
+                err.kind(),
+                std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::UnexpectedEof
+            );
+        }
+        err.source().is_some_and(matches)
+    }
+    matches(err)
 }
 
 /// nginx-style `return`: answer directly with a status (and an optional
@@ -1670,6 +1756,47 @@ mod tests {
 
         let plain_h2 = request_with(Method::GET, Version::HTTP_2, &[]);
         assert!(!HttpUpgradeMatcher.matches(None, &plain_h2));
+    }
+
+    // --- stale-connection retry policy -----------------------------------------
+
+    #[test]
+    fn only_idempotent_methods_are_replayable() {
+        for method in [Method::GET, Method::HEAD, Method::OPTIONS, Method::TRACE] {
+            assert!(is_idempotent(&method), "{method} should be replayable");
+        }
+        for method in [
+            Method::POST,
+            Method::PUT,
+            Method::DELETE,
+            Method::PATCH,
+            Method::CONNECT,
+        ] {
+            assert!(
+                !is_idempotent(&method),
+                "{method} must not be replayed after an unknown-outcome failure"
+            );
+        }
+    }
+
+    #[test]
+    fn empty_body_keeps_its_exact_size_hint() {
+        // The h1 codec picks `Transfer-Encoding: chunked` when the size hint
+        // is unknown. Wrapping an already-complete body in `TimeoutBody`
+        // erased that hint, which is what put a `0\r\n\r\n` terminator into
+        // the upgraded stream.
+        let svc_timeout = Duration::from_secs(60);
+        let untouched = Body::empty();
+        assert!(untouched.is_end_stream());
+        assert_eq!(untouched.size_hint().exact(), Some(0));
+        assert!(
+            TimeoutBody::new(svc_timeout, Body::empty())
+                .size_hint()
+                .exact()
+                .is_none(),
+            "TimeoutBody is expected to drop the exact size hint; \
+             idle_timeout_body must therefore skip complete bodies"
+        );
     }
 
     // --- reserved_response (the service placeholder) ----------------------------
@@ -2314,5 +2441,207 @@ mod tests {
             .unwrap();
         let resp = String::from_utf8_lossy(&resp);
         assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+    }
+
+    /// An upgrade handshake must not forward any HTTP body framing into the
+    /// tunnel. A client that sends no `Content-Length` (the normal shape of a
+    /// handshake) leaves the proxy with a zero-length request body; if that
+    /// body is forwarded as `Transfer-Encoding: chunked`, the terminating
+    /// `0\r\n\r\n` chunk is written to the backend *after* the `101` — i.e.
+    /// into the switched-protocol stream — and the backend reads it as the
+    /// first frame of the new protocol (headscale: a corrupt Noise message,
+    /// then the connection drops).
+    ///
+    /// The backend below only answers the upgrade and then waits for the
+    /// client's first frame, which is exactly what a Noise/DERP backend does.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn upgrade_handshake_forwards_no_body_framing() {
+        use rama::http::server::HttpServer;
+        use rama::tcp::server::TcpListener;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend_addr = backend.local_addr().unwrap();
+        let (frames_tx, frames_rx) = tokio::sync::oneshot::channel::<Vec<u8>>();
+        tokio::spawn(async move {
+            let (mut conn, _) = backend.accept().await.unwrap();
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                if conn.read_exact(&mut byte).await.is_err() {
+                    return;
+                }
+                head.push(byte[0]);
+            }
+            conn.write_all(
+                b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: tailscale-control-protocol\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            // Whatever arrives here is the tunnel's first bytes. A proxy that
+            // forwarded chunked framing prepends the `0\r\n\r\n` terminator.
+            let mut first = [0u8; 4];
+            let _ = conn.read_exact(&mut first).await;
+            let _ = frames_tx.send(first.to_vec());
+            let _ = conn.write_all(b"PONG").await;
+        });
+
+        let exec = Executor::default();
+        let mut routes = HashMap::new();
+        routes.insert(
+            "test.local".to_string(),
+            rc_proxy(&[("/", &format!("http://{backend_addr}"))]),
+        );
+        let proxy_svc = ProxyService::new(
+            Arc::new(BackendMap::new(Arc::new(routes))),
+            Arc::new(ArcSwap::from_pointee(None)),
+            Arc::new(ArcSwap::from_pointee(None)),
+            build_backend_client(exec.clone()).expect("backend client"),
+            Duration::from_secs(5),
+            Duration::from_secs(60),
+        );
+        let svc = upgrade_proxy_service(exec.clone(), proxy_svc.clone(), proxy_svc);
+        let listener = TcpListener::bind_address("127.0.0.1:0", exec.clone())
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = listener.serve(HttpServer::auto(exec).service(svc)).await;
+        });
+
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        // No Content-Length and no Transfer-Encoding: the shape the Tailscale
+        // client uses for `POST /ts2021`.
+        client
+            .write_all(
+                b"POST /ts2021 HTTP/1.1\r\nHost: test.local\r\nConnection: upgrade\r\nUpgrade: tailscale-control-protocol\r\nX-Tailscale-Handshake: AAAA\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            client.read_exact(&mut byte).await.unwrap();
+            head.push(byte[0]);
+        }
+        assert!(String::from_utf8_lossy(&head).starts_with("HTTP/1.1 101"));
+        client.write_all(b"PING").await.unwrap();
+        let mut pong = [0u8; 4];
+        tokio::time::timeout(Duration::from_secs(2), client.read_exact(&mut pong))
+            .await
+            .expect("tunnel reply timed out")
+            .unwrap();
+        assert_eq!(&pong, b"PONG");
+
+        let first = frames_rx.await.expect("backend saw the first frame");
+        assert_eq!(
+            first, b"PING",
+            "backend received HTTP body framing inside the tunnel: {first:?}"
+        );
+    }
+
+    /// A pooled backend connection that the backend closed while it sat idle
+    /// must not turn the next request into a `502`. The pool only notices the
+    /// close when the request is written to the dead socket, so the proxy has
+    /// to replay the (bodyless) request once on a fresh connection.
+    ///
+    /// The backend here closes each connection immediately after responding,
+    /// which makes the stale-connection window deterministic instead of
+    /// depending on a keep-alive timer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stale_pooled_connection_is_retried() {
+        use rama::http::server::HttpServer;
+        use rama::tcp::server::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend_addr = backend.local_addr().unwrap();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let accepted_by_server = accepted.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut conn, _) = backend.accept().await.unwrap();
+                accepted_by_server.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut head = Vec::new();
+                    let mut byte = [0u8; 1];
+                    while !head.ends_with(b"\r\n\r\n") {
+                        match conn.read_exact(&mut byte).await {
+                            Ok(_) => head.push(byte[0]),
+                            Err(_) => return,
+                        }
+                    }
+                    let _ = conn
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                        .await;
+                    // Drop the connection while it is still pooled on our side.
+                    let mut sink = [0u8; 64];
+                    let _ =
+                        tokio::time::timeout(Duration::from_millis(1), conn.read(&mut sink)).await;
+                });
+            }
+        });
+
+        let exec = Executor::default();
+        let mut routes = HashMap::new();
+        routes.insert(
+            "test.local".to_string(),
+            rc_proxy(&[("/", &format!("http://{backend_addr}"))]),
+        );
+        let proxy_svc = ProxyService::new(
+            Arc::new(BackendMap::new(Arc::new(routes))),
+            Arc::new(ArcSwap::from_pointee(None)),
+            Arc::new(ArcSwap::from_pointee(None)),
+            build_backend_client(exec.clone()).expect("backend client"),
+            Duration::from_secs(5),
+            Duration::from_secs(60),
+        );
+        let listener = TcpListener::bind_address("127.0.0.1:0", exec.clone())
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = listener
+                .serve(HttpServer::auto(exec).service(proxy_svc))
+                .await;
+        });
+
+        // Every request reuses whatever the pool holds. Without a retry the
+        // even-numbered requests land on a connection the backend already
+        // closed and come back 502.
+        let mut statuses = Vec::new();
+        for path in ["/1", "/2", "/3", "/4", "/5", "/6"] {
+            let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+            client
+                .write_all(format!("GET {path} HTTP/1.1\r\nHost: test.local\r\n\r\n").as_bytes())
+                .await
+                .unwrap();
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                if client.read_exact(&mut byte).await.is_err() {
+                    break;
+                }
+                head.push(byte[0]);
+            }
+            let mut body = [0u8; 2];
+            let _ =
+                tokio::time::timeout(Duration::from_secs(2), client.read_exact(&mut body)).await;
+            statuses.push(
+                String::from_utf8_lossy(&head)
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .to_string(),
+            );
+        }
+
+        assert_eq!(
+            statuses,
+            vec!["HTTP/1.1 200 OK"; 6],
+            "a stale pooled connection surfaced as an error (accepted backend connections: {})",
+            accepted.load(Ordering::SeqCst),
+        );
     }
 }
