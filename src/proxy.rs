@@ -133,7 +133,7 @@ pub struct Location {
     pub return_: Option<Return>,
     /// Absolute directory to serve matching requests from — nginx's `root`
     /// with `try_files`/`index` semantics, but with the escape checks in
-    /// [`crate::files`] applied to every lookup. Mutually exclusive with
+    /// `files.rs` applied to every lookup. Mutually exclusive with
     /// [`Location::proxy_pass`] and [`Location::return_`]. Paths are
     /// percent-decoded and resolved inside this directory only; a miss is a
     /// `404` unless [`Location::spa`] is set.

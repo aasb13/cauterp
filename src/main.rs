@@ -101,9 +101,8 @@ pub struct DomainConfig {
     /// file's body is served with that status for errors this domain produces
     /// itself (`404` from a location or a static miss) and for upstream
     /// `500`/`502`/`503`/`504`. Keys are strings because YAML map keys are;
-    /// they are validated as 4xx/5xx codes at load time
-    /// ([`crate::files::resolve_error_pages`]). Empty = the historical empty
-    /// error responses.
+    /// they are validated as 4xx/5xx codes at load time. Empty = the historical
+    /// empty error responses.
     #[serde(default)]
     pub error_page: HashMap<String, String>,
 }
