@@ -26,6 +26,7 @@
 //! future HTTP/3 server layer.
 
 mod control;
+mod files;
 mod fingerprint;
 mod logging;
 mod proxy;
@@ -96,6 +97,15 @@ pub struct DomainConfig {
     /// Enable only if the backend reads this header.
     #[serde(default)]
     pub forward_port: bool,
+    /// Optional `error_page` table: HTTP status -> absolute file path. The
+    /// file's body is served with that status for errors this domain produces
+    /// itself (`404` from a location or a static miss) and for upstream
+    /// `500`/`502`/`503`/`504`. Keys are strings because YAML map keys are;
+    /// they are validated as 4xx/5xx codes at load time
+    /// ([`crate::files::resolve_error_pages`]). Empty = the historical empty
+    /// error responses.
+    #[serde(default)]
+    pub error_page: HashMap<String, String>,
 }
 
 /// The optional `default` section of `config.yaml`: a catch-all host.
@@ -202,11 +212,12 @@ struct Config {
 
 /// Resolve a domain's (or the `default` section's) raw [`proxy::Location`]
 /// list into the sorted, validated [`proxy::RouteConfig`] form: normalize each
-/// location's path, resolve its `proxy_pass`/`return` action, sort
-/// longest-path-first, and reject duplicate paths. Shared by the startup load
-/// and SIGHUP reload.
+/// location's path, resolve its `proxy_pass`/`return`/`root` action, sort
+/// longest-path-first, and reject duplicate paths. The domain's `error_page`
+/// table is resolved alongside it. Shared by the startup load and SIGHUP reload.
 fn build_route_config(
     locations: &[proxy::Location],
+    error_page: &HashMap<String, String>,
     forward_host: bool,
     forward_port: bool,
     owner: &str,
@@ -235,6 +246,7 @@ fn build_route_config(
         locations: resolved,
         forward_host,
         forward_port,
+        error_pages: Arc::new(files::resolve_error_pages(error_page, owner)?),
     })
 }
 
@@ -244,7 +256,13 @@ fn build_route_config(
 fn build_backend_map(config: &Config) -> Result<HashMap<String, proxy::RouteConfig>, BoxError> {
     let mut map = HashMap::new();
     for d in &config.domains {
-        let rc = build_route_config(&d.locations, d.forward_host, d.forward_port, &d.name)?;
+        let rc = build_route_config(
+            &d.locations,
+            &d.error_page,
+            d.forward_host,
+            d.forward_port,
+            &d.name,
+        )?;
         map.insert(d.name.clone(), rc);
     }
     Ok(map)
@@ -272,6 +290,7 @@ fn build_default_route_config(config: &Config) -> Result<Option<proxy::RouteConf
     match &config.default {
         Some(default) => Ok(Some(build_route_config(
             &default.locations,
+            &HashMap::new(),
             default.forward_host,
             default.forward_port,
             "the default section",
@@ -377,11 +396,18 @@ impl Config {
         // load so a bad location fails loudly — including `--validate`, which
         // only parses (it never builds the live ArcSwap maps).
         for d in &cfg.domains {
-            build_route_config(&d.locations, d.forward_host, d.forward_port, &d.name)?;
+            build_route_config(
+                &d.locations,
+                &d.error_page,
+                d.forward_host,
+                d.forward_port,
+                &d.name,
+            )?;
         }
         if let Some(default) = &cfg.default {
             build_route_config(
                 &default.locations,
+                &HashMap::new(),
                 default.forward_host,
                 default.forward_port,
                 "the default section",
@@ -1599,6 +1625,7 @@ domains:
         assert_eq!(cfg.domains[0].locations[1].path, "/admin");
         let rc = build_route_config(
             &cfg.domains[0].locations,
+            &cfg.domains[0].error_page,
             cfg.domains[0].forward_host,
             cfg.domains[0].forward_port,
             &cfg.domains[0].name,
@@ -1636,6 +1663,7 @@ domains:
         let cfg = Config::from_str(yaml).unwrap();
         let rc = build_route_config(
             &cfg.domains[0].locations,
+            &cfg.domains[0].error_page,
             cfg.domains[0].forward_host,
             cfg.domains[0].forward_port,
             &cfg.domains[0].name,
@@ -1646,7 +1674,7 @@ domains:
                 assert!(*https, "https:// -> https=true");
                 assert_eq!(authority, "10.0.0.5:8443");
             }
-            proxy::Action::Return { .. } => panic!("expected Proxy"),
+            other => panic!("expected Proxy, got {other:?}"),
         }
     }
 
@@ -1662,17 +1690,20 @@ domains:
         let cfg = Config::from_str(yaml).unwrap();
         let rc = build_route_config(
             &cfg.domains[0].locations,
+            &cfg.domains[0].error_page,
             cfg.domains[0].forward_host,
             cfg.domains[0].forward_port,
             &cfg.domains[0].name,
         )
         .unwrap();
         match &rc.locations[0].action {
-            proxy::Action::Return { status, location } => {
+            proxy::Action::Return {
+                status, location, ..
+            } => {
                 assert_eq!(*status, 404);
                 assert!(location.is_none());
             }
-            proxy::Action::Proxy { .. } => panic!("expected Return"),
+            other => panic!("expected Return, got {other:?}"),
         }
     }
 
@@ -1688,17 +1719,20 @@ domains:
         let cfg = Config::from_str(yaml).unwrap();
         let rc = build_route_config(
             &cfg.domains[0].locations,
+            &cfg.domains[0].error_page,
             cfg.domains[0].forward_host,
             cfg.domains[0].forward_port,
             &cfg.domains[0].name,
         )
         .unwrap();
         match &rc.locations[0].action {
-            proxy::Action::Return { status, location } => {
+            proxy::Action::Return {
+                status, location, ..
+            } => {
                 assert_eq!(*status, 301);
                 assert_eq!(location.as_deref(), Some("https://elsewhere/"));
             }
-            proxy::Action::Proxy { .. } => panic!("expected Return"),
+            other => panic!("expected Return, got {other:?}"),
         }
     }
 
@@ -1728,6 +1762,176 @@ domains:
         let cfg = Config::from_str(yaml).unwrap();
         assert!(cfg.domains[0].forward_host);
         assert!(cfg.domains[0].forward_port);
+    }
+
+    // --- static files: `root` locations, `return` bodies, `error_page` ------
+
+    /// A `root` location parses into `Action::Files` with every option, and
+    /// `index` defaults to `["index.html"]`.
+    #[test]
+    fn config_from_str_parses_root_location() {
+        let yaml = r#"
+domains:
+  - name: static.example.com
+    locations:
+      - path: /
+        root: /srv/www/site
+        spa: true
+        autoindex: true
+      - path: /assets
+        root: /srv/www/assets
+        index: [main.css]
+"#;
+        let cfg = Config::from_str(yaml).unwrap();
+        let rc = build_route_config(
+            &cfg.domains[0].locations,
+            &cfg.domains[0].error_page,
+            cfg.domains[0].forward_host,
+            cfg.domains[0].forward_port,
+            &cfg.domains[0].name,
+        )
+        .unwrap();
+        let site = rc.select_location("/deep/route").expect("root match");
+        match &site.action {
+            proxy::Action::Files(files) => {
+                assert_eq!(files.root, PathBuf::from("/srv/www/site"));
+                assert_eq!(files.index, vec!["index.html".to_string()]);
+                assert!(files.spa);
+                assert!(files.autoindex);
+            }
+            other => panic!("expected Files, got {other:?}"),
+        }
+        match &rc.select_location("/assets/x.css").unwrap().action {
+            proxy::Action::Files(files) => {
+                assert_eq!(files.index, vec!["main.css".to_string()]);
+                assert!(!files.spa);
+            }
+            other => panic!("expected Files, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn config_from_str_rejects_relative_root() {
+        let yaml = r#"
+domains:
+  - name: static.example.com
+    locations:
+      - root: www/site
+"#;
+        assert!(Config::from_str(yaml).is_err());
+    }
+
+    #[test]
+    fn config_from_str_rejects_spa_with_no_index() {
+        let yaml = r#"
+domains:
+  - name: static.example.com
+    locations:
+      - root: /srv/www/site
+        index: []
+        spa: true
+"#;
+        assert!(Config::from_str(yaml).is_err());
+    }
+
+    #[test]
+    fn config_from_str_rejects_index_without_root() {
+        let yaml = r#"
+domains:
+  - name: static.example.com
+    locations:
+      - proxy_pass: "http://127.0.0.1:8080"
+        index: [index.html]
+"#;
+        assert!(Config::from_str(yaml).is_err());
+    }
+
+    /// `return` with a body parses into the body form; a `content_type` with no
+    /// body is rejected rather than silently guessed at.
+    #[test]
+    fn config_from_str_parses_return_body_and_rejects_a_bodyless_content_type() {
+        let yaml = r#"
+domains:
+  - name: static.example.com
+    locations:
+      - path: /forms
+        return: { status: 200, body: "ok\n", content_type: "text/plain" }
+"#;
+        let cfg = Config::from_str(yaml).unwrap();
+        let rc = build_route_config(
+            &cfg.domains[0].locations,
+            &cfg.domains[0].error_page,
+            cfg.domains[0].forward_host,
+            cfg.domains[0].forward_port,
+            &cfg.domains[0].name,
+        )
+        .unwrap();
+        match &rc.locations[0].action {
+            proxy::Action::Return {
+                status,
+                body,
+                content_type,
+                ..
+            } => {
+                assert_eq!(*status, 200);
+                assert_eq!(body.as_deref(), Some("ok\n"));
+                assert_eq!(content_type.as_deref(), Some("text/plain"));
+            }
+            other => panic!("expected Return, got {other:?}"),
+        }
+
+        let bad = r#"
+domains:
+  - name: static.example.com
+    locations:
+      - return: { status: 404, content_type: "text/html" }
+"#;
+        assert!(Config::from_str(bad).is_err());
+    }
+
+    /// `error_page` keys are status strings, validated at load.
+    #[test]
+    fn config_from_str_parses_error_page_and_rejects_bad_statuses() {
+        let yaml = r#"
+domains:
+  - name: static.example.com
+    error_page:
+      "404": /404.html
+      "502": /502.html
+    locations:
+      - root: /srv/www/site
+"#;
+        let cfg = Config::from_str(yaml).unwrap();
+        let rc = build_route_config(
+            &cfg.domains[0].locations,
+            &cfg.domains[0].error_page,
+            cfg.domains[0].forward_host,
+            cfg.domains[0].forward_port,
+            &cfg.domains[0].name,
+        )
+        .unwrap();
+        assert_eq!(rc.error_pages.len(), 2);
+        assert_eq!(rc.error_pages[&404], PathBuf::from("/404.html"));
+
+        let bad_status = r#"
+domains:
+  - name: static.example.com
+    error_page:
+      "nope": /404.html
+    locations:
+      - root: /srv/www/site
+"#;
+        assert!(Config::from_str(bad_status).is_err());
+
+        let relative_file = r#"
+domains:
+  - name: static.example.com
+    error_page:
+      "404": 404.html
+    locations:
+      - root: /srv/www/site
+"#;
+        assert!(Config::from_str(relative_file).is_err());
     }
 
     // --- `default` catch-all ------------------------------------------------
@@ -1765,14 +1969,14 @@ default:
                 assert!(!*https);
                 assert_eq!(authority, "127.0.0.1:6000");
             }
-            proxy::Action::Return { .. } => panic!("expected Proxy"),
+            other => panic!("expected Proxy, got {other:?}"),
         }
         match &rc.select_location("/api/users").unwrap().action {
             proxy::Action::Proxy { https, authority } => {
                 assert!(!*https);
                 assert_eq!(authority, "127.0.0.1:5000");
             }
-            proxy::Action::Return { .. } => panic!("expected Proxy"),
+            other => panic!("expected Proxy, got {other:?}"),
         }
     }
 

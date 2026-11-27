@@ -32,6 +32,7 @@
 
 use std::collections::HashMap;
 use std::convert::Infallible;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -122,24 +123,69 @@ pub struct Location {
     #[serde(default)]
     pub proxy_pass: Option<String>,
     /// Answer the request directly (no backend) — nginx's `return`. Either a
-    /// bare status code (`return: 404`) or a redirect table
-    /// (`return: { status: 301, location: "https://..." }`). Mutually
-    /// exclusive with [`Location::proxy_pass`]. Renamed to the config key
-    /// `return` (a Rust keyword, hence the `_` suffix on the field) via serde.
+    /// bare status code (`return: 404`), a body table
+    /// (`return: { status: 200, body: "ok\n", content_type: "text/plain" }`),
+    /// or a redirect table (`return: { status: 301, location: "https://..." }`).
+    /// Mutually exclusive with [`Location::proxy_pass`] and
+    /// [`Location::root`]. Renamed to the config key `return` (a Rust keyword,
+    /// hence the `_` suffix on the field) via serde.
     #[serde(default, rename = "return")]
     pub return_: Option<Return>,
+    /// Absolute directory to serve matching requests from — nginx's `root`
+    /// with `try_files`/`index` semantics, but with the escape checks in
+    /// [`crate::files`] applied to every lookup. Mutually exclusive with
+    /// [`Location::proxy_pass`] and [`Location::return_`]. Paths are
+    /// percent-decoded and resolved inside this directory only; a miss is a
+    /// `404` unless [`Location::spa`] is set.
+    #[serde(default)]
+    pub root: Option<String>,
+    /// File names tried, in order, for a directory request. Defaults to
+    /// `["index.html"]` when omitted; an explicit empty list is a config error
+    /// (a directory request could never be answered). Only valid with
+    /// [`Location::root`].
+    #[serde(default)]
+    pub index: Option<Vec<String>>,
+    /// Serve the index file with `200` for a path that resolves to no file —
+    /// the history-API fallback an SPA needs. Off by default so a static site
+    /// keeps answering `404` for a typo. Only valid with [`Location::root`].
+    #[serde(default)]
+    pub spa: bool,
+    /// Render an HTML directory listing when a directory has no index file.
+    /// Off by default (a listing exposes the directory's contents). Only valid
+    /// with [`Location::root`].
+    #[serde(default)]
+    pub autoindex: bool,
 }
 
-/// nginx `return` directive: a bare status code, or a redirect (status +
-/// `Location`).
+/// nginx `return` directive: a bare status code, a status with a body, or a
+/// redirect (status + `Location`).
+///
+/// The variants are ordered for `#[serde(untagged)]` — the first shape that
+/// matches wins — and the shapes are disjoint by their required fields: `body`
+/// only appears in [`Return::Body`], `content_type` alone only in
+/// [`Return::ContentTypeOnly`], `location` only in [`Return::Redirect`].
+/// `ContentTypeOnly` exists purely so `content_type` without a `body` fails with
+/// a sentence that says so, instead of serde's "data did not match any variant".
 #[derive(Debug, Clone, Deserialize)]
 #[serde(untagged)]
 pub enum Return {
-    /// `return: 404` — respond with this status and an empty body.
-    Status(u16),
+    /// `return: { status: 200, body: "ok\n", content_type: "text/plain" }` —
+    /// respond with this status and body (nested `location`/`body` tables stay
+    /// unambiguous because the required keys differ).
+    Body {
+        status: u16,
+        body: String,
+        #[serde(default)]
+        content_type: Option<String>,
+    },
+    /// `return: { status: 404, content_type: "text/html" }` — rejected in
+    /// [`resolve_location`]: a content type without a body describes nothing.
+    ContentTypeOnly { status: u16, content_type: String },
     /// `return: { status: 301, location: "https://..." }` — respond with
     /// this status and a `Location` header (a redirect).
     Redirect { status: u16, location: String },
+    /// `return: 404` — respond with this status and an empty body.
+    Status(u16),
 }
 
 /// Serde default for [`Location::path`] = `/`.
@@ -165,27 +211,57 @@ pub enum Action {
     /// `proxy_pass` URL scheme); `authority` is the `host:port` from that URL
     /// (the connection target and the access-log `backend` field).
     Proxy { https: bool, authority: String },
-    /// Answer directly: a status and an optional `Location` header (redirect).
-    /// Not proxied, so no access-log `backend`.
+    /// Answer directly: a status, an optional `Location` header (redirect), and
+    /// an optional body with its content type. Not proxied, so no access-log
+    /// `backend`.
     Return {
         status: u16,
         location: Option<String>,
+        body: Option<String>,
+        content_type: Option<String>,
     },
+    /// Serve the request from a directory. `Arc`-shared so cloning the action
+    /// out of the routing snapshot on every request stays a refcount bump, not
+    /// a `PathBuf` and `Vec` copy.
+    Files(Arc<crate::files::StaticFiles>),
 }
 
 /// Resolve a raw [`Location`] (parsed from the config) into a [`ResolvedLocation`],
 /// given its already-normalized path. Validates:
-///   - exactly one of `proxy_pass` / `return` is set;
+///   - exactly one of `proxy_pass` / `return` / `root` is set;
 ///   - `proxy_pass` is a `http://` or `https://` URL with a non-empty host
 ///     (the `host:port` authority — the port is part of the URL, the scheme
 ///     selects plain HTTP vs TLS);
-///   - `return` statuses are valid HTTP status codes (100–599).
+///   - `return` statuses are valid HTTP status codes (100–599), a `body` comes
+///     with a 2xx–5xx status, and `content_type` never appears without a `body`;
+///   - `root` is an absolute path whose `index` entries are plain file names,
+///     and `index` / `spa` / `autoindex` are only set alongside it.
 pub fn resolve_location(
     loc: &Location,
     normalized_path: &str,
 ) -> Result<ResolvedLocation, BoxError> {
-    let action = match (&loc.proxy_pass, &loc.return_) {
-        (Some(url), None) => {
+    let actions = [
+        loc.proxy_pass.is_some(),
+        loc.return_.is_some(),
+        loc.root.is_some(),
+    ];
+    let set = actions.iter().filter(|set| **set).count();
+    if set != 1 {
+        return Err(if set == 0 {
+            "location: must set one of `proxy_pass`, `return`, or `root`".to_string()
+        } else {
+            "location: set only one of `proxy_pass`, `return`, or `root`".to_string()
+        }
+        .into());
+    }
+    if loc.root.is_none() && (loc.index.is_some() || loc.spa || loc.autoindex) {
+        return Err(
+            "location: `index`, `spa`, and `autoindex` only apply to a `root` location".into(),
+        );
+    }
+
+    let action = match (&loc.proxy_pass, &loc.return_, &loc.root) {
+        (Some(url), None, None) => {
             // Parse `scheme://authority` — the constrained `proxy_pass` form.
             // The scheme selects TLS (https) vs plain HTTP (http); the
             // authority (host[:port]) is the connection target. A trailing `/`
@@ -221,13 +297,41 @@ pub fn resolve_location(
                 authority: authority.to_string(),
             }
         }
-        (None, Some(ret)) => match ret {
+        (None, Some(ret), None) => match ret {
             Return::Status(s) => {
                 validate_status(*s)?;
                 Action::Return {
                     status: *s,
                     location: None,
+                    body: None,
+                    content_type: None,
                 }
+            }
+            Return::Body {
+                status,
+                body,
+                content_type,
+            } => {
+                validate_status(*status)?;
+                // A body on a 1xx or a non-standard status would be dropped by
+                // the client or by our own HTTP stack; refuse it at load.
+                if !(200..=599).contains(status) {
+                    return Err(format!(
+                        "location return: a `body` needs a 2xx–5xx status (got {status})"
+                    )
+                    .into());
+                }
+                Action::Return {
+                    status: *status,
+                    location: None,
+                    body: Some(body.clone()),
+                    content_type: content_type.clone(),
+                }
+            }
+            Return::ContentTypeOnly { .. } => {
+                return Err(
+                    "location return: `content_type` describes a body; set `body` as well".into(),
+                );
             }
             Return::Redirect { status, location } => {
                 validate_status(*status)?;
@@ -239,15 +343,21 @@ pub fn resolve_location(
                 Action::Return {
                     status: *status,
                     location: Some(location.clone()),
+                    body: None,
+                    content_type: None,
                 }
             }
         },
-        (Some(_), Some(_)) => {
-            return Err("location: set either `proxy_pass` or `return`, not both".into());
+        (None, None, Some(root)) => {
+            Action::Files(Arc::new(crate::files::StaticFiles::from_config(
+                root,
+                loc.index.as_deref(),
+                loc.spa,
+                loc.autoindex,
+            )?))
         }
-        (None, None) => {
-            return Err("location: must set either `proxy_pass` or `return`".into());
-        }
+        // The exactly-one check above already rejected every other shape.
+        _ => unreachable!("location action selection is checked above"),
     };
     Ok(ResolvedLocation {
         path: normalized_path.to_string(),
@@ -276,6 +386,11 @@ pub struct RouteConfig {
     /// Opt-in (per domain): set `X-Forwarded-Port` to 443 (the public TLS port).
     /// Default false (header is stripped and not re-added).
     pub forward_port: bool,
+    /// `error_page` map for this host: status -> absolute file. Applied to
+    /// locally produced errors (`404` from a location or a file miss) and to
+    /// `500`/`502`/`503`/`504` from upstream (see [`apply_error_page`]).
+    /// `Arc`-shared so a request can hold it across awaits without copying.
+    pub error_pages: Arc<HashMap<u16, PathBuf>>,
 }
 
 impl RouteConfig {
@@ -1190,25 +1305,49 @@ impl ProxyService {
         // `route_cfg` ends here (before the await below), keeping the future Send.
         let forward_host = route_cfg.forward_host;
         let forward_port = route_cfg.forward_port;
+        // Same reason: the error-page table is `Arc`-shared, so taking a clone
+        // of the handle (not the map) lets it outlive the routing snapshot
+        // borrow and be used after the backend await.
+        let error_pages = Arc::clone(&route_cfg.error_pages);
         // Resolve the location for this path (longest matching prefix), then
-        // either answer directly (`return`) or forward to its `proxy_pass`
-        // backend. `select_location` borrows `route_cfg`; we extract owned
-        // values (the action) so the borrow ends before the await below,
+        // forward to its `proxy_pass` backend, answer it directly (`return`), or
+        // serve it from disk (`root`). `select_location` borrows `route_cfg`; we
+        // clone the action out so the borrow ends before the await below,
         // keeping the future Send.
-        let (https, backend) = match route_cfg.select_location(&path) {
-            Some(loc) => match &loc.action {
-                Action::Proxy { https, authority } => (*https, authority.clone()),
-                Action::Return { status, location } => {
-                    // nginx `return`: answer directly (not proxied → no access
-                    // log entry). Logged at INFO like the reserved service path.
-                    tracing::info!(%domain, status, "location return");
-                    return (return_response(*status, location.as_deref()), None);
-                }
-            },
+        let action = route_cfg
+            .select_location(&path)
+            .map(|loc| loc.action.clone());
+        let (https, backend) = match action {
+            Some(Action::Proxy { https, authority }) => (https, authority),
+            Some(Action::Return {
+                status,
+                location,
+                body,
+                content_type,
+            }) => {
+                // nginx `return`: answer directly (not proxied → no access
+                // log entry). Logged at INFO like the reserved service path.
+                tracing::info!(%domain, status, "location return");
+                let resp = return_response(
+                    status,
+                    location.as_deref(),
+                    body.as_deref(),
+                    content_type.as_deref(),
+                );
+                return (apply_error_page(resp, &error_pages).await, None);
+            }
+            Some(Action::Files(files)) => {
+                // Serve from the configured directory. The same access-log rule
+                // as `return` applies: this is the proxy's own answer, not a
+                // backend's, so there is no `backend` field to log.
+                let resp = crate::files::serve(&req, &files).await;
+                return (apply_error_page(resp, &error_pages).await, None);
+            }
             None => {
                 // No location matched within this domain — nginx answers 404.
                 tracing::info!(%domain, %path, "no location matched -> 404");
-                return (return_response(404, None), None);
+                let resp = return_response(404, None, None, None);
+                return (apply_error_page(resp, &error_pages).await, None);
             }
         };
 
@@ -1376,6 +1515,16 @@ impl ProxyService {
                 if !is_upgrade {
                     strip_hop_by_hop_response_headers(resp.headers_mut());
                 }
+                // A domain's `error_page` covers the upstream failures a client
+                // should be able to read as the site's own page. The body is
+                // replaced but the status is kept, so monitoring and clients
+                // still see the failure; a missing file leaves the backend's
+                // response untouched.
+                let resp = if is_upstream_error(resp.status()) {
+                    apply_error_page(resp, &error_pages).await
+                } else {
+                    resp
+                };
                 (
                     resp.map(|b| self.idle_timeout_body(b)),
                     Some(AccessInfo { domain, backend }),
@@ -1383,7 +1532,8 @@ impl ProxyService {
             }
             Ok(Err(e)) => {
                 tracing::error!(error = ?e, %domain, %backend, "backend request failed");
-                (bad_gateway(), Some(AccessInfo { domain, backend }))
+                let resp = apply_error_page(bad_gateway(), &error_pages).await;
+                (resp, Some(AccessInfo { domain, backend }))
             }
             Err(_elapsed) => {
                 tracing::error!(
@@ -1392,7 +1542,8 @@ impl ProxyService {
                     timeout_secs = self.backend_timeout.as_secs(),
                     "backend request timed out",
                 );
-                (gateway_timeout(), Some(AccessInfo { domain, backend }))
+                let resp = apply_error_page(gateway_timeout(), &error_pages).await;
+                (resp, Some(AccessInfo { domain, backend }))
             }
         }
     }
@@ -1522,20 +1673,60 @@ fn is_stale_connection_error(err: &OpaqueError) -> bool {
     matches(err)
 }
 
-/// nginx-style `return`: answer directly with a status (and an optional
-/// `Location` header for a redirect). Used by `locations` entries
-/// with a `return` action. Empty body (like nginx's default for a bare
-/// `return <status>`). Not proxied → no access-log entry (logged at INFO at
-/// the call site).
-fn return_response(status: u16, location: Option<&str>) -> Response {
+/// nginx-style `return`: answer directly with a status, an optional `Location`
+/// header (redirect), and an optional body with its content type. Used by
+/// `locations` entries with a `return` action. Not proxied → no access-log
+/// entry (logged at INFO at the call site).
+///
+/// A body with no explicit `content_type` is sent as `text/plain; charset=utf-8`
+/// — the same default nginx uses for `return <status> "<body>"`, and the one
+/// that renders readably in a browser instead of downloading.
+fn return_response(
+    status: u16,
+    location: Option<&str>,
+    body: Option<&str>,
+    content_type: Option<&str>,
+) -> Response {
     let mut builder = Response::builder()
         .status(StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR));
     if let Some(loc) = location {
         builder = builder.header(header::LOCATION, loc);
     }
+    let body = match body {
+        Some(text) => {
+            builder = builder.header(
+                header::CONTENT_TYPE,
+                content_type.unwrap_or("text/plain; charset=utf-8"),
+            );
+            builder = builder.header(header::CONTENT_LENGTH, text.len().to_string());
+            Body::from(text.to_string())
+        }
+        None => Body::empty(),
+    };
     builder
-        .body(Body::empty())
+        .body(body)
         .unwrap_or_else(|_| Response::new(Body::empty()))
+}
+
+/// Statuses whose body a domain's `error_page` may replace on an upstream
+/// response. Only the gateway/server failures: a `404` from the backend is the
+/// application's own page and must not be overwritten by an nginx-style default.
+fn is_upstream_error(status: StatusCode) -> bool {
+    matches!(status.as_u16(), 500 | 502 | 503 | 504)
+}
+
+/// Replace a response's body with the configured `error_page` file for its
+/// status, keeping the status. Anything else — no mapping, an unreadable file —
+/// leaves the response exactly as it was, because a broken error page must not
+/// turn one failure into another.
+async fn apply_error_page(resp: Response, error_pages: &HashMap<u16, PathBuf>) -> Response {
+    let status = resp.status();
+    let Some(path) = error_pages.get(&status.as_u16()) else {
+        return resp;
+    };
+    crate::files::error_page_response(status, path)
+        .await
+        .unwrap_or(resp)
 }
 
 /// Remove every `X-Forwarded-*` and `X-Real-IP` header from the request.
@@ -1666,7 +1857,23 @@ mod tests {
             action: Action::Return {
                 status,
                 location: location.map(str::to_string),
+                body: None,
+                content_type: None,
             },
+        }
+    }
+
+    /// Build a raw [`Location`] with everything but the action unset, for the
+    /// `resolve_location` validation tests.
+    fn raw_location(path: &str, proxy_pass: Option<&str>, ret: Option<Return>) -> Location {
+        Location {
+            path: path.to_string(),
+            proxy_pass: proxy_pass.map(str::to_string),
+            return_: ret,
+            root: None,
+            index: None,
+            spa: false,
+            autoindex: false,
         }
     }
 
@@ -1678,6 +1885,7 @@ mod tests {
             locations: pairs.iter().map(|(p, u)| loc_proxy(p, u)).collect(),
             forward_host: false,
             forward_port: false,
+            error_pages: Arc::new(HashMap::new()),
         }
     }
 
@@ -1924,7 +2132,7 @@ mod tests {
                 assert!(*https, "https:// scheme -> https=true");
                 assert_eq!(authority, "10.0.0.5:8443");
             }
-            Action::Return { .. } => panic!("expected Proxy action"),
+            other => panic!("expected Proxy action, got {other:?}"),
         }
     }
 
@@ -1934,14 +2142,17 @@ mod tests {
             locations: vec![loc_return("/old", 301, Some("https://new.example.com/"))],
             forward_host: false,
             forward_port: false,
+            error_pages: Arc::new(HashMap::new()),
         };
         let loc = c.select_location("/old").expect("match");
         match &loc.action {
-            Action::Return { status, location } => {
+            Action::Return {
+                status, location, ..
+            } => {
                 assert_eq!(*status, 301);
                 assert_eq!(location.as_deref(), Some("https://new.example.com/"));
             }
-            Action::Proxy { .. } => panic!("expected Return action"),
+            other => panic!("expected Return action, got {other:?}"),
         }
     }
 
@@ -1949,111 +2160,222 @@ mod tests {
 
     #[test]
     fn resolve_location_parses_http_and_https() {
-        let http = Location {
-            path: "/".into(),
-            proxy_pass: Some("http://127.0.0.1:8080".into()),
-            return_: None,
-        };
+        let http = raw_location("/", Some("http://127.0.0.1:8080"), None);
         let r = resolve_location(&http, "/").unwrap();
         match r.action {
             Action::Proxy { https, authority } => {
                 assert!(!https);
                 assert_eq!(authority, "127.0.0.1:8080");
             }
-            Action::Return { .. } => panic!("expected Proxy"),
+            other => panic!("expected Proxy, got {other:?}"),
         }
 
-        let https = Location {
-            path: "/".into(),
-            proxy_pass: Some("https://10.0.0.5:8443".into()),
-            return_: None,
-        };
+        let https = raw_location("/", Some("https://10.0.0.5:8443"), None);
         let r = resolve_location(&https, "/").unwrap();
         match r.action {
             Action::Proxy { https, authority } => {
                 assert!(https);
                 assert_eq!(authority, "10.0.0.5:8443");
             }
-            Action::Return { .. } => panic!("expected Proxy"),
+            other => panic!("expected Proxy, got {other:?}"),
         }
     }
 
     #[test]
     fn resolve_location_parses_return_status_and_redirect() {
-        let s = Location {
-            path: "/x".into(),
-            proxy_pass: None,
-            return_: Some(Return::Status(404)),
-        };
+        let s = raw_location("/x", None, Some(Return::Status(404)));
         let r = resolve_location(&s, "/x").unwrap();
         match r.action {
-            Action::Return { status, location } => {
+            Action::Return {
+                status, location, ..
+            } => {
                 assert_eq!(status, 404);
                 assert!(location.is_none());
             }
-            Action::Proxy { .. } => panic!("expected Return"),
+            other => panic!("expected Return, got {other:?}"),
         }
 
-        let redir = Location {
-            path: "/old".into(),
-            proxy_pass: None,
-            return_: Some(Return::Redirect {
+        let redir = raw_location(
+            "/old",
+            None,
+            Some(Return::Redirect {
                 status: 301,
                 location: "https://new.example.com/".into(),
             }),
-        };
+        );
         let r = resolve_location(&redir, "/old").unwrap();
         match r.action {
-            Action::Return { status, location } => {
+            Action::Return {
+                status, location, ..
+            } => {
                 assert_eq!(status, 301);
                 assert_eq!(location.as_deref(), Some("https://new.example.com/"));
             }
-            Action::Proxy { .. } => panic!("expected Return"),
+            other => panic!("expected Return, got {other:?}"),
         }
     }
 
     #[test]
     fn resolve_location_rejects_both_or_neither() {
-        let both = Location {
-            path: "/".into(),
-            proxy_pass: Some("http://h:1".into()),
-            return_: Some(Return::Status(204)),
-        };
+        let both = raw_location("/", Some("http://h:1"), Some(Return::Status(204)));
         assert!(resolve_location(&both, "/").is_err());
 
-        let neither = Location {
-            path: "/".into(),
-            proxy_pass: None,
-            return_: None,
-        };
+        let neither = raw_location("/", None, None);
         assert!(resolve_location(&neither, "/").is_err());
     }
 
     #[test]
     fn resolve_location_rejects_bad_scheme_or_missing_host() {
-        let ftp = Location {
-            path: "/".into(),
-            proxy_pass: Some("ftp://h:1".into()),
-            return_: None,
-        };
+        let ftp = raw_location("/", Some("ftp://h:1"), None);
         assert!(resolve_location(&ftp, "/").is_err());
 
-        let no_host = Location {
-            path: "/".into(),
-            proxy_pass: Some("http://".into()),
-            return_: None,
-        };
+        let no_host = raw_location("/", Some("http://"), None);
         assert!(resolve_location(&no_host, "/").is_err());
     }
 
     #[test]
     fn resolve_location_rejects_bad_status() {
-        let bad = Location {
+        let bad = raw_location("/", None, Some(Return::Status(99)));
+        assert!(resolve_location(&bad, "/").is_err());
+    }
+
+    // --- resolve_location: return bodies and root locations ----------------
+
+    #[test]
+    fn resolve_location_carries_a_return_body_and_content_type() {
+        let loc = raw_location(
+            "/forms",
+            None,
+            Some(Return::Body {
+                status: 200,
+                body: "ok\n".into(),
+                content_type: Some("text/plain".into()),
+            }),
+        );
+        let resolved = resolve_location(&loc, "/forms").unwrap();
+        match resolved.action {
+            Action::Return {
+                status,
+                location,
+                body,
+                content_type,
+            } => {
+                assert_eq!(status, 200);
+                assert!(location.is_none());
+                assert_eq!(body.as_deref(), Some("ok\n"));
+                assert_eq!(content_type.as_deref(), Some("text/plain"));
+            }
+            other => panic!("expected Return, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn resolve_location_rejects_a_content_type_without_a_body() {
+        let loc = raw_location(
+            "/x",
+            None,
+            Some(Return::ContentTypeOnly {
+                status: 404,
+                content_type: "text/html".into(),
+            }),
+        );
+        let err = resolve_location(&loc, "/x").unwrap_err().to_string();
+        assert!(err.contains("content_type"), "{err}");
+    }
+
+    #[test]
+    fn resolve_location_rejects_a_body_on_a_non_2xx_status() {
+        let loc = raw_location(
+            "/x",
+            None,
+            Some(Return::Body {
+                status: 100,
+                body: "nope".into(),
+                content_type: None,
+            }),
+        );
+        let err = resolve_location(&loc, "/x").unwrap_err().to_string();
+        assert!(err.contains("2xx"), "{err}");
+    }
+
+    #[test]
+    fn resolve_location_builds_a_root_location() {
+        let loc = Location {
             path: "/".into(),
             proxy_pass: None,
-            return_: Some(Return::Status(99)),
+            return_: None,
+            root: Some("/srv/www".into()),
+            index: Some(vec!["index.html".into(), "fallback.htm".into()]),
+            spa: true,
+            autoindex: false,
         };
-        assert!(resolve_location(&bad, "/").is_err());
+        let resolved = resolve_location(&loc, "/").unwrap();
+        match resolved.action {
+            Action::Files(files) => {
+                assert_eq!(files.root, PathBuf::from("/srv/www"));
+                assert_eq!(
+                    files.index,
+                    vec!["index.html".to_string(), "fallback.htm".to_string()]
+                );
+                assert!(files.spa);
+                assert!(!files.autoindex);
+            }
+            other => panic!("expected Files, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn resolve_location_rejects_a_relative_root() {
+        let loc = Location {
+            path: "/".into(),
+            proxy_pass: None,
+            return_: None,
+            root: Some("srv/www".into()),
+            index: None,
+            spa: false,
+            autoindex: false,
+        };
+        let err = resolve_location(&loc, "/").unwrap_err().to_string();
+        assert!(err.contains("absolute"), "{err}");
+    }
+
+    #[test]
+    fn resolve_location_rejects_spa_with_an_empty_index() {
+        let loc = Location {
+            path: "/".into(),
+            proxy_pass: None,
+            return_: None,
+            root: Some("/srv/www".into()),
+            index: Some(Vec::new()),
+            spa: true,
+            autoindex: false,
+        };
+        assert!(resolve_location(&loc, "/").is_err());
+    }
+
+    #[test]
+    fn resolve_location_rejects_root_side_options_without_a_root() {
+        let loc = Location {
+            path: "/".into(),
+            proxy_pass: Some("http://127.0.0.1:8080".into()),
+            return_: None,
+            root: None,
+            index: None,
+            spa: true,
+            autoindex: false,
+        };
+        assert!(resolve_location(&loc, "/").is_err());
+
+        let conflicted = Location {
+            path: "/".into(),
+            proxy_pass: Some("http://127.0.0.1:8080".into()),
+            return_: None,
+            root: Some("/srv/www".into()),
+            index: None,
+            spa: false,
+            autoindex: false,
+        };
+        assert!(resolve_location(&conflicted, "/").is_err());
     }
     // --- strip_forwarded_headers: spoofing protection -----------------------
 

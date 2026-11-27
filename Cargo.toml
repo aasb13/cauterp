@@ -18,7 +18,9 @@ rama = { version = "0.3", features = ["rustls", "aws-lc", "http-full", "haproxy"
 
 # Async runtime. rama is built on tokio; we need the multi-thread runtime plus
 # signal handling for graceful shutdown on SIGTERM/SIGINT.
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "net"] }
+# `fs` is for `static` locations reading files off disk; `io-util` provides
+# `ReadBuf`/`AsyncSeekExt`, which the 64 KiB file body needs.
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "net", "fs", "io-util"] }
 
 # Structured logging. tracing emits the JA3/JA4/connection log lines; the
 # subscriber initializes the global collector from RUST_LOG.
@@ -41,8 +43,10 @@ tracing-appender = "0.2"
 # Gzip compression of archived (old) log files.
 flate2 = "1.1"
 
-# Date/time for log file date suffixes and archival date comparison.
-time = { version = "0.3", features = ["formatting", "macros"] }
+# Date/time for log file date suffixes and archival date comparison, plus the
+# HTTP date (`Last-Modified`, `If-Modified-Since`) formatting and parsing in
+# `files.rs`.
+time = { version = "0.3", features = ["formatting", "parsing", "macros"] }
 
 # X.509 certificate parsing for the cert-expiry monitor. Already a transitive
 # dependency (via rama's TLS stack), so adding it here pulls nothing new.
@@ -57,6 +61,14 @@ arc-swap = "1.7"
 # rama's body utilities — `TimeoutBody`, `OnDropBody`), so this adds no new
 # compilation.
 pin-project-lite = "0.2"
+
+# `Content-Type` for served files and error pages, from the file extension.
+# Already a transitive dependency (via rama), so this pulls nothing new.
+mime_guess = "2.0"
+
+# Percent-decoding of request paths for `static` locations. Already a transitive
+# dependency (via rama), so this pulls nothing new.
+percent-encoding = "2.3"
 
 # --- Release profile ---------------------------------------------------------
 # A network-facing daemon benefits from whole-program optimization (LTO) and a
