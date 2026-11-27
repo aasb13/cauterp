@@ -961,6 +961,22 @@ mod tests {
     }
 
     #[test]
+    fn absent_limits_enforce_nothing() {
+        // Rate limiting is opt-in: with no `limits` section the limiter holds
+        // no caps, no per-IP slots and no bucket, so admission can never
+        // refuse -- however hard a single client leans on it.
+        let limiter = Limiter::new(&Limits::default());
+        let now = Instant::now();
+        let peer = Some("198.51.100.7".parse().expect("client address"));
+        for _ in 0..10_000 {
+            assert!(
+                limiter.admit(peer, now).is_ok(),
+                "an unconfigured limiter refused a request"
+            );
+        }
+    }
+
+    #[test]
     fn rejection_status_is_429_by_default_and_503_when_configured() {
         let default = RequestLimit {
             rate: RateSpec {

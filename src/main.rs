@@ -4322,6 +4322,36 @@ domains:
     }
 
     #[test]
+    fn config_enables_no_limit_unless_one_is_configured() {
+        let cfg = Config::from_str(
+            r#"
+domains:
+  - name: example.local
+    locations:
+      - proxy_pass: "http://127.0.0.1:8080"
+"#,
+        )
+        .expect("minimal config");
+        assert!(cfg.limits.is_none(), "no `limits` section means no caps");
+        assert!(
+            cfg.domains[0].locations[0].limit_req.is_none(),
+            "no `limit_req` on the location means no rate limit"
+        );
+        let route = build_route_config(
+            &cfg.domains[0].locations,
+            &cfg.domains[0].error_page,
+            cfg.domains[0].forward_host,
+            cfg.domains[0].forward_port,
+            &cfg.domains[0].name,
+        )
+        .expect("route config");
+        assert!(
+            route.locations[0].limit.is_none(),
+            "a resolved location carries no limit unless configured"
+        );
+    }
+
+    #[test]
     fn config_from_str_parses_every_location_access_directive() {
         let users = users_file("every-directive", "admin:{plain}s3cret\n");
         let yaml = format!(
