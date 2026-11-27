@@ -48,7 +48,7 @@ use time::OffsetDateTime;
 use tracing_appender::non_blocking::WorkerGuard;
 use tracing_appender::rolling::{RollingFileAppender, Rotation};
 use tracing_subscriber::filter;
-use tracing_subscriber::{EnvFilter, Layer, fmt, layer::SubscriberExt, util::SubscriberInitExt};
+use tracing_subscriber::{EnvFilter, Layer, layer::SubscriberExt, util::SubscriberInitExt};
 
 /// The tracing target used for access-log events. Events emitted with this target
 /// are routed exclusively to `access.log`; everything else goes to `error.log`
@@ -233,7 +233,7 @@ pub fn init_logging(
         tracing_subscriber::registry()
             // Access log file: only cauterp::access, clean, JSON.
             .with(
-                fmt::layer()
+                tracing_subscriber::fmt::layer()
                     .with_writer(access_nb)
                     .with_ansi(false)
                     .with_target(false)
@@ -243,7 +243,7 @@ pub fn init_logging(
             )
             // Error log file: WARN+ non-access, JSON.
             .with(
-                fmt::layer()
+                tracing_subscriber::fmt::layer()
                     .with_writer(error_nb)
                     .with_ansi(false)
                     .json()
@@ -252,7 +252,7 @@ pub fn init_logging(
             )
             // stderr / journald: INFO+ everything (incl. access), JSON.
             .with(
-                fmt::layer()
+                tracing_subscriber::fmt::layer()
                     .with_writer(std::io::stderr)
                     .json()
                     .with_filter(stderr_env.clone()),
@@ -262,7 +262,7 @@ pub fn init_logging(
         tracing_subscriber::registry()
             // Access log file: only cauterp::access, no level/target prefix.
             .with(
-                fmt::layer()
+                tracing_subscriber::fmt::layer()
                     .with_writer(access_nb)
                     .with_ansi(false)
                     .with_target(false)
@@ -271,7 +271,7 @@ pub fn init_logging(
             )
             // Error log file: WARN+ non-access.
             .with(
-                fmt::layer()
+                tracing_subscriber::fmt::layer()
                     .with_writer(error_nb)
                     .with_ansi(false)
                     .with_filter(non_access)
@@ -282,7 +282,7 @@ pub fn init_logging(
             // `journalctl -u cauterp -g cauterp::access` and `-g "WARN|ERROR"`
             // both work.
             .with(
-                fmt::layer()
+                tracing_subscriber::fmt::layer()
                     .with_writer(std::io::stderr)
                     .with_filter(stderr_env),
             )

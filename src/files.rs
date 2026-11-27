@@ -262,8 +262,8 @@ pub async fn serve(req: &Request, cfg: &StaticFiles) -> Response {
             .unwrap_or_else(|_| Response::new(Body::empty()));
     }
 
-    let raw = req.uri().path();
-    let Some((segments, trailing_slash)) = decode_segments(raw) else {
+    let raw = req.uri().path_or_root();
+    let Some((segments, trailing_slash)) = decode_segments(raw.as_ref()) else {
         return empty_response(StatusCode::NOT_FOUND);
     };
     let Some(root) = Root::open(&cfg.root).await else {
@@ -312,12 +312,14 @@ async fn spa_or_not_found(req: &Request, root: &Root, cfg: &StaticFiles) -> Resp
 
 /// `301` to the same path with a trailing slash, keeping the query string.
 fn directory_redirect(req: &Request) -> Response {
-    let mut location = String::with_capacity(req.uri().path().len() + 1);
-    location.push_str(req.uri().path());
+    let path = req.uri().path_or_root();
+    let mut location = String::with_capacity(path.len() + 1);
+    location.push_str(&path);
     location.push('/');
-    if let Some(query) = req.uri().query() {
+    let query = req.uri().query_or_empty();
+    if !query.is_empty() {
         location.push('?');
-        location.push_str(query);
+        location.push_str(&query);
     }
     let Ok(value) = HeaderValue::from_str(&location) else {
         return empty_response(StatusCode::NOT_FOUND);
@@ -633,7 +635,7 @@ fn modified_secs(time: SystemTime) -> Option<u64> {
 /// 9110 §5.6.7). `time`'s built-in RFC 2822 formatter writes a numeric offset
 /// where HTTP requires the literal `GMT`.
 const HTTP_DATE: &[time::format_description::FormatItem<'static>] = time::macros::format_description!(
-    "[weekday repr:short], [day repr:2] [month repr:short] [year] [hour repr:2]:[minute]:[second] GMT"
+    "[weekday repr:short], [day padding:zero] [month repr:short] [year] [hour repr:24 padding:zero]:[minute padding:zero]:[second padding:zero] GMT"
 );
 
 fn http_date(time: SystemTime) -> Option<String> {

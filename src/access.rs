@@ -84,6 +84,14 @@ pub struct CidrRange {
     prefix: u8,
 }
 
+impl std::fmt::Display for CidrRange {
+    /// The canonical `addr/prefix` form: what [`CidrRange::parse`] accepts, so
+    /// `--dump-config` writes a range the loader reads back.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}/{}", self.base, self.prefix)
+    }
+}
+
 impl CidrRange {
     /// Parse `addr/prefix`. Every malformed input (missing `/`, bad address,
     /// non-numeric or out-of-range prefix, v4-mapped v6 base) is an error.
@@ -110,10 +118,15 @@ impl CidrRange {
             )
             .into());
         }
+        let base = match base {
+            IpAddr::V4(v4) => IpAddr::V4((u32::from(v4) & v4_mask(prefix)).into()),
+            IpAddr::V6(v6) => IpAddr::V6((u128::from(v6) & v6_mask(prefix)).into()),
+        };
         Ok(Self { base, prefix })
     }
 
-    /// Whether `ip` falls inside this network (both sides in the same family).
+    /// Mask the base to the prefix, so `10.1.2.3/8` and `10.0.0.0/8` are one
+    /// range rather than two spellings that compare unequal.
     pub fn contains(&self, ip: IpAddr) -> bool {
         match (self.base, canonical_ip(ip)) {
             (IpAddr::V4(net), IpAddr::V4(ip)) => {
@@ -182,14 +195,15 @@ struct Rule {
     source: Source,
 }
 
-/// A location's `allow`/`deny` lists, flattened into one ordered rule list in
-/// config-document order and resolved at load time.
+/// A location's `allow`/`deny` lists, resolved into one ordered rule list at
+/// load time.
 ///
-/// Deserialized from the location mapping itself (the `Location` field is
-/// `#[serde(flatten)]`), because the two YAML keys are separate lists and
-/// "first match wins in config order" is only meaningful across both of them.
-/// Keys that are not `allow`/`deny` are skipped, keeping the config's existing
-/// leniency about unknown keys.
+/// The `Location` fields are two separate lists, so document order between
+/// them is not recoverable; [`AccessRules::from_lists`] therefore consults
+/// every `allow` entry before any `deny` entry. That makes the canonical
+/// `allow: [lan]` + `deny: ["all"]` shape behave as nginx users expect (the
+/// list is consulted, then everything else is refused) and keeps the result
+/// independent of how a YAML writer happened to order two mapping keys.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AccessRules {
     rules: Vec<Rule>,
@@ -215,6 +229,35 @@ impl AccessRules {
 
     pub fn is_empty(&self) -> bool {
         self.rules.is_empty()
+    }
+
+    /// Build the rule list from a location's two config lists. `allow` first,
+    /// so `allow: [lan]` + `deny: ["all"]` reads as "the LAN, nothing else";
+    /// see the type docs for why the interleaved order is not preserved.
+    pub fn from_lists(allow: &[String], deny: &[String]) -> Result<Self, String> {
+        let parse = |entry: &str| {
+            if entry.eq_ignore_ascii_case("all") {
+                Ok(Source::Any)
+            } else {
+                CidrRange::parse(entry)
+                    .map(Source::Cidr)
+                    .map_err(|e| e.to_string())
+            }
+        };
+        let mut rules = Vec::with_capacity(allow.len() + deny.len());
+        for entry in allow {
+            rules.push(Rule {
+                allow: true,
+                source: parse(entry)?,
+            });
+        }
+        for entry in deny {
+            rules.push(Rule {
+                allow: false,
+                source: parse(entry)?,
+            });
+        }
+        Ok(Self { rules })
     }
 }
 
@@ -284,16 +327,22 @@ impl TrustedProxies {
     pub fn is_empty(&self) -> bool {
         self.ranges.is_empty()
     }
-
-    pub fn len(&self) -> usize {
-        self.ranges.len()
-    }
 }
 
 /// The trusted-proxy list shared by the listener (which inserts a snapshot
 /// into every request) and the SIGHUP handler (which swaps it wholesale, like
 /// the routing and certificate maps — never in part).
 pub type TrustedProxyMap = Arc<ArcSwap<TrustedProxies>>;
+
+/// The trusted-proxy table as a request extension.
+///
+/// rama's [`Extension`](rama::extensions::Extension) is a marker trait with
+/// explicit impls, so a bare `Arc<TrustedProxies>` cannot be stored; the
+/// newtype keeps the per-request cost a refcount bump.
+#[derive(Debug, Clone)]
+pub struct TrustedProxiesExtension(pub Arc<TrustedProxies>);
+
+impl rama::extensions::Extension for TrustedProxiesExtension {}
 
 /// Resolve the **real** client IP of a request.
 ///
@@ -326,8 +375,8 @@ pub fn real_client_ip(req: &Request) -> Option<IpAddr> {
         })?;
     let trusted = req
         .extensions()
-        .get_ref::<Arc<TrustedProxies>>()
-        .map(|proxies| &**proxies);
+        .get_ref::<TrustedProxiesExtension>()
+        .map(|proxies| &*proxies.0);
     let hops: Vec<&str> = req
         .headers()
         .get_all(header::X_FORWARDED_FOR)
@@ -390,7 +439,8 @@ where
     type Error = S::Error;
 
     async fn serve(&self, req: Request) -> Result<Self::Output, Self::Error> {
-        req.extensions().insert(self.proxies.load_full());
+        req.extensions()
+            .insert(TrustedProxiesExtension(self.proxies.load_full()));
         self.inner.serve(req).await
     }
 }
@@ -554,10 +604,8 @@ fn parse_hex32(text: &str) -> Option<[u8; 32]> {
         return None;
     }
     let mut out = [0u8; 32];
-    for (i, pair) in bytes.chunks_exact(2).enumerate() {
-        let hi = hex_digit(pair[0])?;
-        let lo = hex_digit(pair[1])?;
-        out[i] = hi << 4 | lo;
+    for (slot, pair) in out.iter_mut().zip(bytes.as_chunks::<2>().0) {
+        *slot = hex_digit(pair[0])? << 4 | hex_digit(pair[1])?;
     }
     Some(out)
 }
@@ -1029,13 +1077,21 @@ deny: ["all"]
         );
         // Two proxies: the rightmost untrusted hop is the real client.
         assert_eq!(
-            resolve_client_ip(peer, Some(&proxies), &["198.51.100.7, 10.0.0.2, 10.0.0.3"]),
+            resolve_client_ip(
+                peer,
+                Some(&proxies),
+                &["198.51.100.7", "10.0.0.2", "10.0.0.3"]
+            ),
             v4("198.51.100.7")
         );
         // A spoofed prefix appended by the client is ignored: the walk stops at
         // the first hop a trusted proxy actually added.
         assert_eq!(
-            resolve_client_ip(peer, Some(&proxies), &["9.9.9.9, 198.51.100.7, 10.0.0.2"]),
+            resolve_client_ip(
+                peer,
+                Some(&proxies),
+                &["9.9.9.9", "198.51.100.7", "10.0.0.2"]
+            ),
             v4("198.51.100.7")
         );
     }
@@ -1248,7 +1304,10 @@ deny: ["all"]
     fn declared_content_length_over_the_cap_is_rejected() {
         let with_length = |n: u64| {
             let mut headers = HeaderMap::new();
-            headers.insert(header::CONTENT_LENGTH, HeaderValue::from(n.to_string()));
+            headers.insert(
+                header::CONTENT_LENGTH,
+                HeaderValue::from_str(&n.to_string()).unwrap(),
+            );
             headers
         };
         assert!(!declared_body_exceeds(&with_length(1024), 1024));

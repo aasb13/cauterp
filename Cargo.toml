@@ -18,13 +18,18 @@ rama = { version = "0.3", features = ["rustls", "aws-lc", "http-full", "haproxy"
 
 # Async runtime. rama is built on tokio; we need the multi-thread runtime plus
 # signal handling for graceful shutdown on SIGTERM/SIGINT. `sync` provides the
-# semaphores behind the per-IP and process-wide concurrency caps in ratelimit.rs
-# (a feature of the tokio crate already here, not a new dependency).
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "net", "sync"] }
-# signal handling for graceful shutdown on SIGTERM/SIGINT.
-# `fs` is for `root` locations reading files off disk; `io-util` provides
-# `ReadBuf`/`AsyncSeekExt`, which the 64 KiB file body needs.
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "net", "fs", "io-util"] }
+# semaphores behind the per-IP and process-wide concurrency caps in ratelimit.rs;
+# `fs` and `io-util` back `root` locations, which read files off disk in bounded
+# chunks. All are features of the tokio crate already here, not new dependencies.
+tokio = { version = "1", features = [
+    "rt-multi-thread",
+    "macros",
+    "signal",
+    "net",
+    "sync",
+    "fs",
+    "io-util",
+] }
 
 # Structured logging. tracing emits the JA3/JA4/connection log lines; the
 # subscriber initializes the global collector from RUST_LOG.

@@ -554,7 +554,7 @@ impl Limiter {
     /// Non-blocking throughout: a request that cannot be admitted now is
     /// rejected now, with the response for the limit it hit. `now` is injected
     /// so the refill behaviour is testable without sleeping.
-    pub fn admit(&self, peer: Option<IpAddr>, now: Instant) -> Result<Admission, Response> {
+    pub fn admit(&self, peer: Option<IpAddr>, now: Instant) -> Result<Admission, Box<Response>> {
         let global = match &self.max_connections {
             Some((cap, sem)) => match sem.clone().try_acquire_owned() {
                 Ok(permit) => Some(permit),
@@ -565,7 +565,9 @@ impl Limiter {
                         key = "process",
                         "connection limit exceeded",
                     );
-                    return Err(rejection_response(StatusCode::SERVICE_UNAVAILABLE));
+                    return Err(Box::new(rejection_response(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                    )));
                 }
             },
             None => None,
@@ -581,7 +583,7 @@ impl Limiter {
                     burst = rate.burst,
                     "request rate limit exceeded",
                 );
-                return Err(rejection_response(StatusCode::TOO_MANY_REQUESTS));
+                return Err(Box::new(rejection_response(StatusCode::TOO_MANY_REQUESTS)));
             }
         }
 
@@ -597,7 +599,9 @@ impl Limiter {
                             key = %key,
                             "connection limit exceeded",
                         );
-                        return Err(rejection_response(StatusCode::SERVICE_UNAVAILABLE));
+                        return Err(Box::new(rejection_response(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                        )));
                     }
                 }
             }

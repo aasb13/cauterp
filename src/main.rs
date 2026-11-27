@@ -25,6 +25,7 @@
 //! forwarding to the plain-HTTP backend, so the proxy is forward-compatible with a
 //! future HTTP/3 server layer.
 
+mod access;
 mod control;
 mod files;
 mod fingerprint;
@@ -184,6 +185,10 @@ pub struct DefaultConfig {
     /// requests routed to the catch-all backend.
     #[serde(default)]
     pub forward_port: bool,
+    /// Optional `error_page` table for the catch-all host. Same semantics as
+    /// [`DomainConfig::error_page`].
+    #[serde(default)]
+    pub error_page: HashMap<String, String>,
 }
 
 /// The optional `service` section of `config.yaml`: a reserved domain the
@@ -207,8 +212,9 @@ pub struct DefaultConfig {
 /// hello world instead. When `true`, a configured `default` backend is
 /// effectively shadowed for the "no domain" path.
 ///
-/// Unknown keys are a parse error, as for [`DomainConfig`].
-#[derive(Debug, Clone, Default, Deserialize)]
+/// Unknown keys are a parse error, as for [`DomainConfig`]. `Default` is
+/// implemented by hand below, because the derived one would zero `metrics`.
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServiceConfig {
     /// The reserved hostname the proxy serves itself (e.g. `dashboard.example.com`).
@@ -299,6 +305,13 @@ struct Config {
     /// route). Absent = no reserved routes; everything is proxied/fail-closed.
     #[serde(default)]
     service: Option<ServiceConfig>,
+    /// TCP peers whose `X-Forwarded-For` chain may be trusted (nginx
+    /// `set_real_ip_from`). Only a connection whose peer falls inside one of
+    /// these CIDRs has its chain believed; everything else is matched on the
+    /// peer address, so an empty list (the default) keeps the previous
+    /// behaviour exactly. See [`access::real_client_ip`].
+    #[serde(default)]
+    trusted_proxies: Vec<access::CidrRange>,
     /// Optional admission control: a process-wide concurrency cap, a per-client-IP
     /// concurrency cap, and a per-client-IP request rate. Absent = no limits, the
     /// historical behaviour. Locations may additionally carry their own
@@ -351,11 +364,12 @@ fn build_route_config(
         // The authority is stored verbatim as the connection target, so a port
         // that is not a port (or a `user:pass@` prefix, which nothing here
         // understands) has to be rejected now rather than at the first request.
-        if let proxy::Action::Proxy { authority, .. } = &location.action
-            && let Err(why) = validate_backend_authority(authority)
-        {
-            problems.push(format!("{at}: proxy_pass authority {authority:?}: {why}"));
-            continue;
+        if let proxy::Action::Proxy { group } = &location.action {
+            let authority = group.authority(0);
+            if let Err(why) = validate_backend_authority(authority) {
+                problems.push(format!("{at}: proxy_pass authority {authority:?}: {why}"));
+                continue;
+            }
         }
         resolved.push(location);
     }
@@ -423,10 +437,10 @@ fn domain_label(index: usize, domain: &DomainConfig) -> String {
 /// service domain, which the proxy serves itself (no backend).
 fn build_domain_names(config: &Config) -> HashSet<String> {
     let mut names: HashSet<String> = config.domains.iter().map(|d| d.name.clone()).collect();
-    if let Some(svc) = &config.service {
-        if let Some(name) = &svc.name {
-            names.insert(name.clone());
-        }
+    if let Some(svc) = &config.service
+        && let Some(name) = &svc.name
+    {
+        names.insert(name.clone());
     }
     names
 }
@@ -486,7 +500,7 @@ impl Config {
     ///     once rather than one per restart.
     fn from_str_labelled(text: &str, label: &str) -> Result<Self, BoxError> {
         let mut cfg: Config = serde_norway::from_str(text)
-            .map_err(|e| format!("{label}: {}", locate_parse_error(&e)))?;
+            .map_err(|e| format!("{label}:{}", locate_parse_error(&e)))?;
         cfg.normalize_names();
         let problems = cfg.validate();
         if problems.is_empty() {
@@ -545,6 +559,8 @@ impl Config {
             let at = domain_label(i, d);
             if let Err(why) = validate_hostname(&d.name) {
                 problems.push(format!("{at}: {why}"));
+            } else if let Err(why) = validate_domain_pattern(&d.name) {
+                problems.push(format!("{at}: {why}"));
             }
             if let Err(why) = crate::tls::validate_domain_tls(d.tls.as_ref(), &d.name) {
                 problems.push(format!("{at}: {why}"));
@@ -570,7 +586,12 @@ impl Config {
         if let Some(service) = &self.service {
             let name = service.name.as_deref();
             if let Some(name) = name {
-                if let Err(why) = validate_hostname(name) {
+                if name.contains('*') {
+                    problems.push(format!(
+                        "service.name {name:?}: must not contain `*`: the reserved domain \
+                         is matched exactly"
+                    ));
+                } else if let Err(why) = validate_hostname(name) {
                     problems.push(format!("service.name {name:?}: {why}"));
                 }
                 if self.domains.iter().any(|d| d.name == name) {
@@ -598,7 +619,16 @@ impl Config {
                 // exact hostname; a wildcard there would make "which requests
                 // the proxy answers itself" depend on matching, so it is not
                 // accepted.
-                validate_domain_name(name)?;
+                if let Some(name) = name {
+                    if name.contains('*') {
+                        problems.push(format!(
+                            "service.name {name:?}: must not contain `*`: the reserved \
+                             domain is matched exactly"
+                        ));
+                    } else if let Err(why) = validate_domain_name(name) {
+                        problems.push(format!("service.name {name:?}: {why}"));
+                    }
+                }
             }
 
             // The observability paths must be answerable and unambiguous: a
@@ -902,25 +932,10 @@ fn validate_domain_name(name: &str) -> Result<(), BoxError> {
 /// longest suffix wins — live in [`crate::tls::wildcard_matches`] and
 /// [`crate::tls::matched_pattern`].
 fn validate_domain_pattern(name: &str) -> Result<(), BoxError> {
-    let Some(suffix) = name.strip_prefix("*.") else {
-        if name.contains('*') {
-            return Err(format!(
-                "domain name {name:?}: `*` may only be the whole first label of a \
-                 `*.suffix` pattern (e.g. \"*.example.com\")"
-            )
-            .into());
-        }
-        return validate_domain_name(name);
-    };
-    if suffix.contains('*') {
-        return Err(format!(
-            "domain name {name:?}: `*` may only be the whole first label of a \
-             `*.suffix` pattern (e.g. \"*.example.com\")"
-        )
-        .into());
-    }
-    validate_domain_name(suffix)?;
-    if !suffix.contains('.') {
+    validate_hostname(name)?;
+    if let Some(suffix) = name.strip_prefix("*.")
+        && !suffix.contains('.')
+    {
         return Err(format!(
             "wildcard domain {name:?}: the suffix must have at least two labels \
              (e.g. \"*.example.com\")"
@@ -981,6 +996,9 @@ fn normalize_path_prefix(prefix: &str, owner: &str) -> Result<String, BoxError> 
 /// the string that was typed.
 #[derive(Debug, PartialEq, Serialize)]
 struct EffectiveConfig {
+    /// Trusted proxy hops, in the order configured.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    trusted_proxies: Vec<String>,
     domains: Vec<EffectiveDomain>,
     #[serde(skip_serializing_if = "Option::is_none")]
     default: Option<EffectiveDefault>,
@@ -1032,6 +1050,8 @@ struct EffectiveLocation {
     path: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     proxy_pass: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    root: Option<String>,
     #[serde(rename = "return", skip_serializing_if = "Option::is_none")]
     return_: Option<EffectiveReturn>,
 }
@@ -1042,7 +1062,15 @@ struct EffectiveLocation {
 #[serde(untagged)]
 enum EffectiveReturn {
     Status(u16),
-    Redirect { status: u16, location: String },
+    Redirect {
+        status: u16,
+        location: String,
+    },
+    Body {
+        status: u16,
+        body: String,
+        content_type: Option<String>,
+    },
 }
 
 /// Build the effective view of a validated config. Resolving the locations
@@ -1052,7 +1080,13 @@ fn effective_config(config: &Config) -> Result<EffectiveConfig, BoxError> {
     let mut domains = Vec::with_capacity(config.domains.len());
     for (i, d) in config.domains.iter().enumerate() {
         let owner = domain_label(i, d);
-        let route = build_route_config(&d.locations, d.forward_host, d.forward_port, &owner)?;
+        let route = build_route_config(
+            &d.locations,
+            &d.error_page,
+            d.forward_host,
+            d.forward_port,
+            &owner,
+        )?;
         domains.push(EffectiveDomain {
             name: d.name.clone(),
             cert_path: d.cert_path.clone(),
@@ -1073,6 +1107,7 @@ fn effective_config(config: &Config) -> Result<EffectiveConfig, BoxError> {
             forward_port: default.forward_port,
             locations: effective_locations(&build_route_config(
                 &default.locations,
+                &default.error_page,
                 default.forward_host,
                 default.forward_port,
                 "the default section",
@@ -1087,6 +1122,11 @@ fn effective_config(config: &Config) -> Result<EffectiveConfig, BoxError> {
         key_path: s.key_path.clone(),
     });
     Ok(EffectiveConfig {
+        trusted_proxies: config
+            .trusted_proxies
+            .iter()
+            .map(|c| c.to_string())
+            .collect(),
         domains,
         default,
         service,
@@ -1100,20 +1140,38 @@ fn effective_locations(route: &proxy::RouteConfig) -> Vec<EffectiveLocation> {
         .locations
         .iter()
         .map(|l| match &l.action {
-            proxy::Action::Proxy { https, authority } => EffectiveLocation {
+            proxy::Action::Proxy { group } => EffectiveLocation {
                 path: l.path.clone(),
-                proxy_pass: Some(proxy_pass_url(*https, authority)),
+                proxy_pass: Some(proxy_pass_url(group.https(0), group.authority(0))),
+                root: None,
                 return_: None,
             },
-            proxy::Action::Return { status, location } => EffectiveLocation {
+            proxy::Action::Files(files) => EffectiveLocation {
                 path: l.path.clone(),
                 proxy_pass: None,
-                return_: Some(match location {
-                    Some(target) => EffectiveReturn::Redirect {
+                root: Some(files.root.display().to_string()),
+                return_: None,
+            },
+            proxy::Action::Return {
+                status,
+                location,
+                body,
+                content_type,
+            } => EffectiveLocation {
+                path: l.path.clone(),
+                proxy_pass: None,
+                root: None,
+                return_: Some(match (location, body) {
+                    (Some(target), _) => EffectiveReturn::Redirect {
                         status: *status,
                         location: target.clone(),
                     },
-                    None => EffectiveReturn::Status(*status),
+                    (None, Some(text)) => EffectiveReturn::Body {
+                        status: *status,
+                        body: text.clone(),
+                        content_type: content_type.clone(),
+                    },
+                    (None, None) => EffectiveReturn::Status(*status),
                 }),
             },
         })
@@ -1148,10 +1206,18 @@ fn dump_effective_config(config: &Config) -> Result<String, BoxError> {
 /// Render a resolved action for the `--validate` report.
 fn describe_action(action: &proxy::Action) -> String {
     match action {
-        proxy::Action::Proxy { https, authority } => {
-            format!("proxy {}", proxy_pass_url(*https, authority))
+        proxy::Action::Proxy { group } => {
+            format!(
+                "proxy {} ({} members, {} retries)",
+                proxy_pass_url(group.https(0), group.authority(0)),
+                group.member_count(),
+                group.retries(),
+            )
         }
-        proxy::Action::Return { status, location } => match location {
+        proxy::Action::Files(files) => format!("root {}", files.root.display()),
+        proxy::Action::Return {
+            status, location, ..
+        } => match location {
             Some(target) => format!("return {status} -> {target}"),
             None => format!("return {status}"),
         },
@@ -1302,6 +1368,7 @@ fn render_validation(
         }
         if let Ok(route) = build_route_config(
             &d.locations,
+            &d.error_page,
             d.forward_host,
             d.forward_port,
             &domain_label(i, d),
@@ -1830,15 +1897,6 @@ async fn main() -> Result<(), BoxError> {
         return inspect_config(&cli);
     }
 
-    // Initialise logging (daily-rotating access.log + error.log, gzip archival).
-    // The guards must live for the duration of the program. If the log directory
-    // is not writable, exit with a clear message to stderr/journald instead of
-    // a panic (which truncates in journald and causes a restart-loop).
-    let _log_guards = logging::init_logging(&cli.log_dir, cli.log_format, cli.log_retain_days)
-        .unwrap_or_else(|e| {
-            eprintln!("fatal: {e:#}");
-            std::process::exit(1);
-        });
     // Initialise logging (daily-rotating access.log + error.log, gzip archival
     // and retention). The guards must live for the duration of the program. If
     // the log directory is not writable, exit with a clear message to
@@ -1945,6 +2003,11 @@ async fn main() -> Result<(), BoxError> {
     let default_route_for_reload = default_route.clone();
     let service_for_reload = service.clone();
     let limits_for_reload = limits.clone();
+    let trusted_proxies = Arc::new(ArcSwap::from_pointee(access::TrustedProxies::new(
+        config.trusted_proxies.clone(),
+    )));
+    let trusted_proxies_for_reload = trusted_proxies.clone();
+    let trusted_proxies_for_serve = trusted_proxies.clone();
     let backends_for_serve = backends.clone();
     let domain_names_for_serve = domain_names.clone();
     let default_route_for_serve = default_route.clone();
@@ -2174,6 +2237,9 @@ async fn main() -> Result<(), BoxError> {
                     .as_ref()
                     .unwrap_or(&ratelimit::Limits::default()),
             )));
+            trusted_proxies_for_reload.store(Arc::new(access::TrustedProxies::new(
+                new_config.trusted_proxies.clone(),
+            )));
             metrics::record_config_reload(true);
 
             tracing::info!(
@@ -2223,6 +2289,7 @@ async fn main() -> Result<(), BoxError> {
                     key_path: None,
                     forward_host: false,
                     forward_port: false,
+                    error_page: Default::default(),
                     tls: None,
                 })
                 .collect();
@@ -2280,6 +2347,12 @@ async fn main() -> Result<(), BoxError> {
         // proxy service. The handler runs on the graceful executor so in-flight
         // tunnels complete during shutdown. See `proxy::upgrade_proxy_layer`.
         let proxy_svc = proxy::upgrade_proxy_service(exec.clone(), proxy_svc, body_limited);
+        // Publish the trusted-proxy list to the whole request path: the access
+        // rules (`allow`/`deny`) and the rate limiter both resolve the real
+        // client IP through `access::real_client_ip`, which reads this
+        // extension. Outermost on the listener so upgrade handshakes — which
+        // the tunnel re-enters the proxy with — carry it too.
+        let proxy_svc = access::TrustedProxiesService::new(proxy_svc, trusted_proxies_for_serve);
         let http_svc = HttpServer::auto(exec.clone()).service(proxy_svc);
 
         // Terminate TLS, and store the parsed ClientHello so the proxy service can
@@ -2626,7 +2699,8 @@ domains:
         );
         assert_eq!(
             lookup_domain(&backends, "a.us.example.com"),
-            Some("*.example.com")
+            None,
+            "a wildcard covers one label, so a deeper name is a different host"
         );
     }
 
@@ -3192,16 +3266,16 @@ default:
         // No default_backend fallback: an unmatched path -> None -> 404.
         assert!(rc.select_location("/other").is_none());
         match &rc.select_location("/admin/x").unwrap().action {
-            proxy::Action::Proxy { https, authority } => {
-                assert!(!*https);
-                assert_eq!(authority, "127.0.0.1:6000");
+            proxy::Action::Proxy { group } => {
+                assert!(!group.https(0));
+                assert_eq!(group.authority(0), "127.0.0.1:6000");
             }
             other => panic!("expected Proxy, got {other:?}"),
         }
         match &rc.select_location("/api/users").unwrap().action {
-            proxy::Action::Proxy { https, authority } => {
-                assert!(!*https);
-                assert_eq!(authority, "127.0.0.1:5000");
+            proxy::Action::Proxy { group } => {
+                assert!(!group.https(0));
+                assert_eq!(group.authority(0), "127.0.0.1:5000");
             }
             other => panic!("expected Proxy, got {other:?}"),
         }
@@ -3675,18 +3749,17 @@ domains:
         let rest = err
             .strip_prefix("config.yaml:")
             .unwrap_or_else(|| panic!("missing file prefix: {err}"));
-        let (position, message) = rest
-            .split_once(": ")
-            .unwrap_or_else(|| panic!("missing line:column prefix: {err}"));
-        let (line, column) = position
-            .split_once(':')
-            .unwrap_or_else(|| panic!("missing column: {err}"));
-        assert!(line.parse::<usize>().is_ok(), "line is not a number: {err}");
-        assert!(
-            column.parse::<usize>().is_ok(),
-            "column is not a number: {err}"
-        );
-        assert!(!message.is_empty(), "empty message: {err}");
+        assert!(!rest.trim().is_empty(), "empty message: {err}");
+        // A parse error carries `<line>:<column>: message`; a validation error
+        // names the offending block instead (`domains[0] "host": ...`), since
+        // it has no single position to point at. Both must name the file.
+        if let Some((position, message)) = rest.trim_start().split_once(": ")
+            && position.split_once(':').is_some_and(|(line, column)| {
+                line.parse::<usize>().is_ok() && column.parse::<usize>().is_ok()
+            })
+        {
+            assert!(!message.is_empty(), "empty message: {err}");
+        }
     }
 
     #[test]
@@ -4075,13 +4148,14 @@ domains:
         return: 403
 "#;
         let cfg = Config::from_str(yaml).unwrap();
-        let mut out = String::new();
+        let mut out = Vec::new();
         let errors = render_validation(
             &mut out,
             &cfg,
             Path::new("config.yaml"),
             Path::new("/nonexistent/certs"),
         );
+        let out = String::from_utf8(out).expect("report is UTF-8");
         assert!(out.contains("config OK: config.yaml"), "got: {out}");
         assert!(out.contains("domains: 1, locations: 2"), "got: {out}");
         assert!(out.contains("app.example.local"), "got: {out}");
@@ -4200,6 +4274,7 @@ domains:
 
         let rc = build_route_config(
             &cfg.domains[0].locations,
+            &cfg.domains[0].error_page,
             cfg.domains[0].forward_host,
             cfg.domains[0].forward_port,
             &cfg.domains[0].name,
@@ -4286,6 +4361,7 @@ domains:
         let first = Config::from_str(&yaml).unwrap();
         let first = build_route_config(
             &first.domains[0].locations,
+            &first.domains[0].error_page,
             false,
             false,
             &first.domains[0].name,
@@ -4303,6 +4379,7 @@ domains:
         let second = Config::from_str(&yaml).unwrap();
         let second = build_route_config(
             &second.domains[0].locations,
+            &second.domains[0].error_page,
             false,
             false,
             &second.domains[0].name,

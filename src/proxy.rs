@@ -68,7 +68,9 @@ use rama::rt::Executor;
 use rama::service::BoxService;
 use rama::tls::ProtocolVersion;
 use rama::tls::SecureTransport;
-use rama::tls::client::{ClientAuth, ClientAuthData, ServerVerifyMode, TlsClientConfig};
+use rama::tls::client::{
+    ClientAuth, ClientAuthData, NegotiatedTlsParameters, ServerVerifyMode, TlsClientConfig,
+};
 use rama::tls::fingerprint::{Ja3, Ja4};
 use rama::tls::rustls::client::RustlsClientConfigExt as _;
 use rama::tls::rustls::dep::rustls::client::WebPkiServerVerifier;
@@ -83,10 +85,10 @@ use time::OffsetDateTime;
 
 use crate::logging::{self, AccessLine};
 
+use crate::ServiceConfig;
 use crate::access::{self, AccessControl};
 use crate::metrics::{self, RejectReason, UpstreamError};
 use crate::upstream::{Selection, Strategy, UpstreamGroup, UpstreamMember, UpstreamTls};
-use crate::ServiceConfig;
 
 /// Resolve the client IP for a proxied request: prefer the PROXY-protocol
 /// address (a `Forwarded` extension inserted by rama's HaProxy layer, when
@@ -219,12 +221,15 @@ pub struct Location {
     /// with [`Location::root`].
     #[serde(default)]
     pub autoindex: bool,
-    /// nginx `allow` / `deny` source rules — flattened, because both YAML keys
-    /// are separate lists whose *interleaved* order is the rule order.
-    /// Matched on the real client IP ([`access::real_client_ip`]).
-    /// See [`access::AccessRules`].
-    #[serde(default, flatten)]
-    pub access: access::AccessRules,
+    /// nginx `allow`: source ranges (or `all`) permitted to reach this
+    /// location. Matched on the real client IP ([`access::real_client_ip`]);
+    /// every `deny` entry is evaluated first, so an explicit deny wins.
+    #[serde(default)]
+    pub allow: Vec<String>,
+    /// nginx `deny`: source ranges (or `all`) refused before anything is
+    /// forwarded. See [`access::AccessRules`].
+    #[serde(default)]
+    pub deny: Vec<String>,
     /// nginx `auth_basic`: require HTTP Basic credentials listed in
     /// `users_file`. See [`access::BasicAuthConfig`].
     #[serde(default)]
@@ -329,10 +334,6 @@ pub enum Action {
         body: Option<String>,
         content_type: Option<String>,
     },
-    /// Serve the request from a directory. `Arc`-shared so cloning the action
-    /// out of the routing snapshot on every request stays a refcount bump, not
-    /// a `PathBuf` and `Vec` copy.
-    Files(Arc<crate::files::StaticFiles>),
 }
 
 /// Resolve a raw [`Location`] (parsed from the config) into a [`ResolvedLocation`],
@@ -360,6 +361,22 @@ pub fn resolve_location(
     loc: &Location,
     normalized_path: &str,
 ) -> Result<ResolvedLocation, BoxError> {
+    if loc.root.is_some()
+        && (loc.proxy_pass.is_some() || loc.upstreams.is_some() || loc.return_.is_some())
+    {
+        return Err(
+            "location: set either `root` or an action (`proxy_pass`/`upstreams`/`return`), \
+             not both"
+                .into(),
+        );
+    }
+
+    if loc.root.is_none() && (loc.index.is_some() || loc.spa || loc.autoindex) {
+        return Err(
+            "location: `index`, `spa` and `autoindex` only apply to a `root` location".into(),
+        );
+    }
+
     let members = match (&loc.proxy_pass, &loc.upstreams) {
         (Some(_), Some(_)) => {
             return Err(
@@ -451,8 +468,9 @@ pub fn resolve_location(
         },
         (Some(_), Some(_)) => {
             return Err(
-                "location: set either an upstream (`proxy_pass`/`upstreams`) or a direct \
-                 answer (`return`/`root`), not both"
+                "location: set either `proxy_pass` or `return`, not both (`upstreams` is \
+                 the multi-backend form of `proxy_pass`, `root` the static-file form of \
+                 `return`)"
                     .into(),
             );
         }
@@ -461,7 +479,9 @@ pub fn resolve_location(
             // action; anything else was rejected by the exactly-one check above.
             let Some(root) = &loc.root else {
                 return Err(
-                    "location: must set `proxy_pass`, `upstreams`, `return` or `root`".into(),
+                    "location: must set either `proxy_pass` or `return` (or `upstreams` / \
+                     `root`)"
+                        .into(),
                 );
             };
             Action::Files(Arc::new(crate::files::StaticFiles::from_config(
@@ -494,7 +514,8 @@ pub fn resolve_location(
         path: normalized_path.to_string(),
         action,
         access: access::AccessControl::build(
-            &loc.access,
+            &access::AccessRules::from_lists(&loc.allow, &loc.deny)
+                .map_err(|e| format!("location path {normalized_path:?}: {e}"))?,
             loc.basic_auth.as_ref(),
             loc.max_body_bytes,
             loc.add_header.as_ref(),
@@ -580,12 +601,9 @@ impl RouteConfig {
     /// location's prefix matches (the proxy answers 404, matching nginx).
     /// `locations` must be sorted longest-path first (done at load time).
     pub fn select_location(&self, path: &str) -> Option<&ResolvedLocation> {
-        for loc in &self.locations {
-            if prefix_matches(&loc.path, path) {
-                return Some(loc);
-            }
-        }
-        None
+        self.locations
+            .iter()
+            .find(|loc| prefix_matches(&loc.path, path))
     }
 }
 
@@ -992,9 +1010,11 @@ fn upstream_tls_config(tls: &UpstreamTls) -> Result<TlsClientConfig, BoxError> {
         }));
     }
     if let Some(ca_path) = &tls.trusted_ca {
-        let anchors = pem_cert_chain(ca_path)?;
+        // `with_modify_rustls_config` takes an `Fn`, not an `FnOnce`: the
+        // anchors are shared so every invocation gets the same set.
+        let anchors = std::sync::Arc::new(pem_cert_chain(ca_path)?);
         config = config.with_modify_rustls_config(move |client_config| {
-            add_trust_anchors(client_config, anchors)
+            add_trust_anchors(client_config, (*anchors).clone())
         });
     }
     Ok(config)
@@ -1631,7 +1651,7 @@ impl ProxyService {
         let limits = self.limits.load();
         let _admission = match limits.admit(client_ip(&req), Instant::now()) {
             Ok(admission) => admission,
-            Err(rejection) => return (rejection, None),
+            Err(rejection) => return (*rejection, None),
         };
 
         // Metrics bookkeeping for this request: one instant shared by every
@@ -1892,21 +1912,21 @@ impl ProxyService {
                     route_key.as_deref().unwrap_or(domain.as_str()),
                     rc.metrics_index,
                 ),
-            None => match default.as_ref() {
-                // A `default` existed for the unmatched domain (guaranteed by
-                // the resolution match above); use it to preserve path-routing.
-                Some(rc) => (rc, "<default>", metrics::UNMATCHED_INDEX),
-                // Defensive only: never panic.
-                None => {
-                    tracing::warn!(
-                        request_id = %request_id_of(&req),
-                        %domain,
-                        "domain missing from backend map and no default route -> 444",
-                    );
-                    return self.reject(RejectReason::UnknownDomain, &method, started);
-                }
-            },
-        };
+                None => match default.as_ref() {
+                    // A `default` existed for the unmatched domain (guaranteed by
+                    // the resolution match above); use it to preserve path-routing.
+                    Some(rc) => (rc, "<default>", metrics::UNMATCHED_INDEX),
+                    // Defensive only: never panic.
+                    None => {
+                        tracing::warn!(
+                            request_id = %request_id_of(&req),
+                            %domain,
+                            "domain missing from backend map and no default route -> 444",
+                        );
+                        return self.reject(RejectReason::UnknownDomain, &method, started);
+                    }
+                },
+            };
         // forward_host / forward_port are read into locals so the borrow of
         // `route_cfg` ends here (before the await below), keeping the future Send.
         let forward_host = route_cfg.forward_host;
@@ -1915,7 +1935,6 @@ impl ProxyService {
         // of the handle (not the map) lets it outlive the routing snapshot
         // borrow and be used after the backend await.
         let error_pages = Arc::clone(&route_cfg.error_pages);
-        // Resolve the location for this path (longest matching prefix), then
         // Resolve the location for this path (longest matching prefix), then
         // either answer directly (`return`/`root`) or forward to a member of its
         // upstream group. `select_location` borrows `route_cfg`; the action and
@@ -1965,8 +1984,8 @@ impl ProxyService {
             None => {
                 // No location matched within this domain — nginx answers 404.
                 tracing::info!(%domain, %path, "no location matched -> 404");
-                let resp = apply_error_page(return_response(404, None, None, None), &error_pages)
-                    .await;
+                let resp =
+                    apply_error_page(return_response(404, None, None, None), &error_pages).await;
                 return (
                     self.finish(
                         finish_response(resp, access.as_deref()),
@@ -2026,8 +2045,51 @@ impl ProxyService {
                 );
             }
         };
+        // Own the request path (the borrow of `req` ends here) and keep the
+        // query, because a retry builds a fresh URI for a different member.
+        let path = path.to_string();
+        let query = req.uri().query().map(|q| q.as_encoded_str().to_string());
+
+        // The HTTP client this group is sent through: the shared pooled client
+        // unless the group carries TLS options of its own, in which case it has
+        // its own pool (see `UpstreamGroup::pooled_client`). An upgrade
+        // handshake asks for the non-pooled variant for the same reason the
+        // layer keeps one (see [`upgrade_proxy_layer`]).
+        let group_client = match mode {
+            ClientMode::Pooled => group.pooled_client(client),
+            ClientMode::Upgrade => group.upgrade_client(client),
+        };
+        let group_client = match group_client {
+            Ok(client) => client,
+            Err(e) => {
+                tracing::error!(error = %e, %domain, "failed to build the upstream TLS client");
+                let backend = group.authority(0).to_string();
+                return (
+                    bad_gateway(),
+                    Some(AccessInfo {
+                        domain,
+                        backend,
+                        upstream_status: None,
+                        upstream_error: Some(format!(
+                            "failed to build the upstream TLS client: {e}"
+                        )),
+                        timing: None,
+                        retries: 0,
+                    }),
+                );
             }
         };
+
+        // The request id is captured before the request moves into the first
+        // attempt, so the failure paths below can still name it.
+        let request_id = request_id_of(&req).to_string();
+        // Upstream time starts at the dispatch, not at `serve` entry, so the
+        // logged `upstream_ms` covers the backend exchange rather than the route
+        // lookup and header rewriting in front of it.
+        let upstream_start = Instant::now();
+        // Backend dispatches beyond the first: the stale-connection replay and
+        // every retry increment this, and it is what the access log reports.
+        let mut retries = 0u32;
 
         // Pick the member for the first attempt. The choice is made before the
         // URI rewrite because `adapt_request_version` below needs an authority
@@ -2050,6 +2112,10 @@ impl ProxyService {
                     Some(AccessInfo {
                         domain,
                         backend: String::new(),
+                        upstream_status: None,
+                        upstream_error: Some("upstream group has no member to select".to_string()),
+                        timing: None,
+                        retries: 0,
                     }),
                 );
             }
@@ -2066,7 +2132,7 @@ impl ProxyService {
             Ok(uri) => *req.uri_mut() = uri,
             Err(e) => {
                 tracing::error!(
-                    request_id = %request_id_of(&req),
+                    request_id = %request_id,
                     error = ?e,
                     upstream = %upstream,
                     "bad upstream uri",
@@ -2110,7 +2176,7 @@ impl ProxyService {
         // version — so the request we forward is always a valid HTTP/1.1 request.
         if let Err(e) = adapt_request_version(&mut req, Version::HTTP_11) {
             tracing::error!(
-                request_id = %request_id_of(&req),
+                request_id = %request_id,
                 error = ?e,
                 %domain,
                 "failed to adapt request to HTTP/1.1",
@@ -2271,6 +2337,7 @@ impl ProxyService {
                     // the backend's keepalive deadline rather than at a broken
                     // backend.
                     metrics::record_upstream_error(metrics_domain, UpstreamError::StaleRetry);
+                    retries += 1;
                     result = attempt(&group, group_client, first, retry, deadline).await;
                     record_outcome(&group, first, &result);
                 }
@@ -2335,6 +2402,7 @@ impl ProxyService {
             );
             attempted.push(next);
             backend = group.authority(next).to_string();
+            retries += 1;
             result = attempt(&group, group_client, next, retry, deadline).await;
             record_outcome(&group, next, &result);
         }
@@ -2414,7 +2482,7 @@ impl ProxyService {
             }
             Ok(Err(e)) => {
                 tracing::error!(
-                    request_id = %request_id_of(&req),
+                    request_id = %request_id,
                     error = ?e,
                     %domain,
                     %backend,
@@ -2442,7 +2510,7 @@ impl ProxyService {
             }
             Err(_elapsed) => {
                 tracing::error!(
-                    request_id = %request_id_of(&req),
+                    request_id = %request_id,
                     %domain,
                     %backend,
                     timeout_secs = self.backend_timeout.as_secs(),
@@ -2558,7 +2626,7 @@ impl ProxyService {
         svc: &ServiceConfig,
     ) -> (Response, Option<AccessInfo>) {
         let path = req.uri().path_or_root();
-        let endpoint = reserved_endpoint(path, svc);
+        let endpoint = reserved_endpoint(path.as_ref(), svc);
         tracing::info!(%host, %path, endpoint = ?endpoint, "serving reserved service response");
         let resp = match endpoint {
             // The observability surface is read-only. A non-GET on an existing
@@ -2574,7 +2642,7 @@ impl ProxyService {
                 metrics::render_status_json(&metrics::snapshot()),
             ),
             None if path == "/" => reserved_response(),
-            None => return_response(404, None),
+            None => return_response(404, None, None, None),
         };
         (resp, None)
     }
@@ -2847,7 +2915,12 @@ fn record_outcome(group: &UpstreamGroup, idx: usize, outcome: &AttemptResult) {
 /// with a `return` action. Empty body (like nginx's default for a bare
 /// `return <status>`). Not proxied → no access-log entry (logged at INFO at
 /// the call site).
-fn return_response(status: u16, location: Option<&str>) -> Response {
+fn return_response(
+    status: u16,
+    location: Option<&str>,
+    body: Option<&str>,
+    content_type: Option<&str>,
+) -> Response {
     let mut builder = Response::builder()
         .status(StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR));
     if let Some(loc) = location {
@@ -3013,12 +3086,7 @@ mod tests {
     fn location() -> Location {
         Location {
             path: "/".into(),
-            proxy_pass: None,
-            upstreams: None,
-            strategy: None,
-            retries: None,
-            upstream_tls: None,
-            return_: None,
+            ..Location::default()
         }
     }
 
@@ -3036,7 +3104,7 @@ mod tests {
     fn group_of(resolved: &ResolvedLocation) -> &Arc<UpstreamGroup> {
         match &resolved.action {
             Action::Proxy { group } => group,
-            Action::Return { .. } => panic!("expected a Proxy action"),
+            other => panic!("expected a Proxy action, got {other:?}"),
         }
     }
 
@@ -3064,6 +3132,7 @@ mod tests {
                 content_type: None,
             },
             access: None,
+            limit: None,
         }
     }
 
@@ -3074,10 +3143,7 @@ mod tests {
             path: path.to_string(),
             proxy_pass: proxy_pass.map(str::to_string),
             return_: ret,
-            root: None,
-            index: None,
-            spa: false,
-            autoindex: false,
+            ..Location::default()
         }
     }
 
@@ -3098,6 +3164,7 @@ mod tests {
             forward_host: false,
             forward_port: false,
             metrics_index: metrics::UNMATCHED_INDEX,
+            error_pages: Arc::new(HashMap::new()),
         }
     }
 
@@ -3272,6 +3339,7 @@ mod tests {
             build_backend_client(Executor::default()).expect("backend client"),
             Duration::from_secs(5),
             Duration::from_secs(60),
+            no_limits(),
         )
     }
 
@@ -3595,6 +3663,7 @@ mod tests {
             locations: vec![loc_return("/old", 301, Some("https://new.example.com/"))],
             forward_host: false,
             forward_port: false,
+            metrics_index: metrics::UNMATCHED_INDEX,
             error_pages: Arc::new(HashMap::new()),
         };
         let loc = c.select_location("/old").expect("match");
@@ -3813,6 +3882,9 @@ upstream_tls:
     fn resolve_location_rejects_an_unknown_balancing_strategy() {
         let err = location_from_yaml("proxy_pass: http://h:1\nstrategy: magic").unwrap_err();
         assert!(err.to_string().contains("magic"), "{err}");
+    }
+
+    #[test]
     fn resolve_location_rejects_a_content_type_without_a_body() {
         let loc = raw_location(
             "/x",
@@ -3851,13 +3923,10 @@ upstream_tls:
     #[test]
     fn resolve_location_builds_a_root_location() {
         let loc = Location {
-            path: "/".into(),
-            proxy_pass: None,
-            return_: None,
             root: Some("/srv/www".into()),
             index: Some(vec!["index.html".into(), "fallback.htm".into()]),
             spa: true,
-            autoindex: false,
+            ..location()
         };
         let resolved = resolve_location(&loc, "/").unwrap();
         match resolved.action {
@@ -3877,13 +3946,8 @@ upstream_tls:
     #[test]
     fn resolve_location_rejects_a_relative_root() {
         let loc = Location {
-            path: "/".into(),
-            proxy_pass: None,
-            return_: None,
             root: Some("srv/www".into()),
-            index: None,
-            spa: false,
-            autoindex: false,
+            ..location()
         };
         let err = resolve_location(&loc, "/").unwrap_err().to_string();
         assert!(err.contains("absolute"), "{err}");
@@ -3892,13 +3956,10 @@ upstream_tls:
     #[test]
     fn resolve_location_rejects_spa_with_an_empty_index() {
         let loc = Location {
-            path: "/".into(),
-            proxy_pass: None,
-            return_: None,
             root: Some("/srv/www".into()),
             index: Some(Vec::new()),
             spa: true,
-            autoindex: false,
+            ..location()
         };
         assert!(resolve_location(&loc, "/").is_err());
     }
@@ -3906,24 +3967,16 @@ upstream_tls:
     #[test]
     fn resolve_location_rejects_root_side_options_without_a_root() {
         let loc = Location {
-            path: "/".into(),
             proxy_pass: Some("http://127.0.0.1:8080".into()),
-            return_: None,
-            root: None,
-            index: None,
             spa: true,
-            autoindex: false,
+            ..location()
         };
         assert!(resolve_location(&loc, "/").is_err());
 
         let conflicted = Location {
-            path: "/".into(),
             proxy_pass: Some("http://127.0.0.1:8080".into()),
-            return_: None,
             root: Some("/srv/www".into()),
-            index: None,
-            spa: false,
-            autoindex: false,
+            ..location()
         };
         assert!(resolve_location(&conflicted, "/").is_err());
     }
@@ -4551,7 +4604,7 @@ upstream_tls:
         let guarded = Location {
             path: "/admin".into(),
             proxy_pass: Some("http://127.0.0.1:9000".into()),
-            access: serde_norway::from_str(r#"deny: ["all"]"#).unwrap(),
+            deny: vec!["all".to_string()],
             ..Location::default()
         };
         let resolved = resolve_location(&guarded, "/admin").unwrap();

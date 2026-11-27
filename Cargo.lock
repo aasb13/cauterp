@@ -345,6 +345,7 @@ name = "cauterp"
 version = "0.1.0"
 dependencies = [
  "arc-swap",
+ "base64",
  "clap",
  "flate2",
  "mime_guess",
@@ -353,6 +354,8 @@ dependencies = [
  "rama",
  "serde",
  "serde_norway",
+ "sha2",
+ "subtle",
  "time",
  "tokio",
  "tracing",

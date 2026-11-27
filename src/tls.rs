@@ -95,7 +95,7 @@ use rama::tls::rustls::dep::rustls::crypto::KeyProvider;
 use rama::tls::rustls::dep::rustls::pki_types::PrivateKeyDer;
 use rama::tls::rustls::dep::rustls::pki_types::pem::PemObject;
 use rama::tls::rustls::dep::rustls::server::danger::ClientCertVerifier;
-use rama::tls::rustls::dep::rustls::server::{DynamicConfigProvider, RustlsServerConfigExt};
+use rama::tls::rustls::server::{DynamicConfigProvider, RustlsServerConfigExt};
 use rama::tls::server::TlsServerConfig;
 
 use x509_parser::extensions::GeneralName;
@@ -198,7 +198,7 @@ impl ClientAuthMode {
 }
 
 /// Minimum accepted TLS protocol version for a domain.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MinTlsVersion {
     Tls12,
     Tls13,
@@ -207,6 +207,7 @@ enum MinTlsVersion {
 /// A domain's TLS policy after resolution: owned, validated, and ready to be
 /// applied to a `rustls::ServerConfig`. Built by [`TlsOptions::resolve`] from
 /// the raw [`DomainTlsConfig`], or [`Default`] for the reserved `service`
+#[derive(Debug, Clone, PartialEq, Eq)]
 /// domain and the `default` catch-all (which have no `tls` block).
 struct TlsOptions {
     min_version: MinTlsVersion,
@@ -487,22 +488,22 @@ pub fn build_cert_maps(
     // certs_dir convention is used (keyed by the service domain name). The
     // service domain is an exact name (never a wildcard), so it carries the
     // default TLS policy rather than a `tls` block.
-    if let Some(svc) = service {
-        if let Some(name) = svc.name.as_deref() {
-            let cert_path = match svc.cert_path.as_deref() {
-                Some(p) => Path::new(p).to_path_buf(),
-                None => certs_dir.join(name).join("fullchain.pem"),
-            };
-            let key_path = match svc.key_path.as_deref() {
-                Some(p) => Path::new(p).to_path_buf(),
-                None => certs_dir.join(name).join("privkey.pem"),
-            };
-            let (cfg, not_after) =
-                build_single_cert_config(&cert_path, &key_path, Some(name), &TlsOptions::default())
-                    .context(format!("load cert for service domain {name}"))?;
-            configs.insert(name.to_string(), Arc::new(cfg));
-            loaded_expiry.insert(name.to_string(), not_after);
-        }
+    if let Some(svc) = service
+        && let Some(name) = svc.name.as_deref()
+    {
+        let cert_path = match svc.cert_path.as_deref() {
+            Some(p) => Path::new(p).to_path_buf(),
+            None => certs_dir.join(name).join("fullchain.pem"),
+        };
+        let key_path = match svc.key_path.as_deref() {
+            Some(p) => Path::new(p).to_path_buf(),
+            None => certs_dir.join(name).join("privkey.pem"),
+        };
+        let (cfg, not_after) =
+            build_single_cert_config(&cert_path, &key_path, Some(name), &TlsOptions::default())
+                .context(format!("load cert for service domain {name}"))?;
+        configs.insert(name.to_string(), Arc::new(cfg));
+        loaded_expiry.insert(name.to_string(), not_after);
     }
     Ok((configs, loaded_expiry))
 }
@@ -1093,7 +1094,8 @@ mod tests {
         );
         assert_eq!(
             matched_pattern(&map, "a.us.example.com"),
-            Some("*.example.com")
+            None,
+            "a wildcard covers one label, so a deeper name is a different host"
         );
     }
 
