@@ -4,6 +4,11 @@
 # to one or more nginx-style `locations` blocks that decide where matching
 # requests are forwarded (or answered directly).
 #
+# The schema is closed: an unknown key is a startup error naming the field, its
+# line and the accepted alternatives. Two read-only commands help:
+#   cauterp --validate     check this file and the certificates, then exit
+#   cauterp --dump-config  print the configuration as cauterp resolved it
+#
 # Certificate files for each domain are loaded, at startup, from:
 #   certs/<domain>/fullchain.pem
 #   certs/<domain>/privkey.pem
@@ -11,8 +16,7 @@
 # If a domain appears here but its certificate files are missing or unreadable on
 # disk, startup fails loudly. If a TLS ClientHello arrives with an SNI that is NOT
 # listed here (or carries no SNI at all), the TLS handshake is failed closed: no
-# certificate is presented and no domain is leaked back to the scanner. See
-# README.md for the full list of implemented vs. TODO security properties.
+# certificate is presented and no domain is leaked back to the scanner.
 #
 # Each domain may optionally specify explicit cert/key paths (e.g. to point at
 # Certbot's /etc/letsencrypt/live/<domain>/ layout without symlinking). When
@@ -25,18 +29,42 @@
 #       locations:
 #         - proxy_pass: "http://127.0.0.1:4000"
 
+# --- Admission control (OPTIONAL) -------------------------------------------
+# Concurrency is counted in in-flight requests, not TCP connections. A request
+# over either cap is rejected immediately with 503 rather than queued. `rate` is
+# one token bucket per client IP, applied before routing (so it also covers
+# unknown hosts and direct answers).
+#
+#   limits:
+#     max_connections: 5000          # process-wide concurrent requests
+#     connections_per_ip: 200        # concurrent requests per client IP
+#     rate: { rps: 100, burst: 200 } # global per-IP request rate
+
+# --- Trusted proxies (OPTIONAL) ---------------------------------------------
+# Without this, the client is the TCP peer (or the PROXY-protocol address) and
+# any client-supplied X-Forwarded-For is ignored and stripped. Listing a CIDR
+# here makes cauterp trust the X-Forwarded-For chain from a peer inside it and
+# walk it right-to-left to the first address that is not itself a trusted proxy.
+# That address is then what `allow`/`deny` matches on. (The access log, the
+# rate limits and the per-connection fingerprint keep the peer/PROXY address.)
+# Keep it as narrow as the load balancer actually in front of you.
+#
+#   trusted_proxies: ["127.0.0.1/32", "10.0.0.0/8"]
+
 # --- Location blocks (nginx-style) -----------------------------------------
 # Each entry under a domain's `locations` matches a URL path prefix and either
-# proxies or answers directly. `path` defaults to `/` (match every path) when
-# omitted. Longest matching prefix wins; a path that matches no location gets a
-# 404 (like nginx). Segment-boundary match: `/api` matches `/api` and `/api/...`
-# but NOT `/api-v2`. The request path is forwarded to the backend unmodified
-# (no rewrite, no regex, no query-string routing).
+# proxies, answers directly, or serves files. `path` defaults to `/` (match
+# every path) when omitted. Longest matching prefix wins; a path that matches no
+# location gets a 404 (like nginx). Segment-boundary match: `/api` matches
+# `/api` and `/api/...` but NOT `/api-v2`. The request path is forwarded to the
+# backend unmodified (no rewrite, no regex, no query-string routing).
 #
-# Exactly one of these actions per location:
+# Exactly one action per location:
 #   proxy_pass: "http://127.0.0.1:8080"    # or "https://host:port" for TLS
 #   return: 404                            # answer directly, empty body
 #   return: { status: 301, location: "https://elsewhere/" }   # redirect
+#   return: { status: 200, body: "ok\n", content_type: "text/plain" }
+#   root: /srv/www/site                    # serve files from disk
 #
 #   domains:
 #     - name: littlest.strangled.net
@@ -49,6 +77,100 @@
 #
 # A domain with no `locations` at all answers 404 for every path (like nginx
 # with no `location` block).
+
+# --- Upstream groups and balancing (OPTIONAL) ------------------------------
+# A location may name one backend with `proxy_pass`, or several with
+# `upstreams`. `weight` shares out the round-robin cycle; `strategy` selects
+# round_robin (default), least_conn, or ip_hash (one client sticks to one
+# member). `retries` (0..5) retries a transport failure on a different member,
+# but only for an idempotent request whose body is complete -- a POST is never
+# replayed. `upstream_tls` applies to https:// members: verification is on by
+# default, trusted_ca adds internal roots, server_name overrides the SNI, and
+# client_cert/client_key enable mTLS.
+#
+#   locations:
+#     - path: /
+#       upstreams:
+#         - proxy_pass: "http://10.0.0.1:8080"
+#           weight: 3
+#         - proxy_pass: "https://10.0.0.2:8443"
+#       strategy: round_robin
+#       retries: 1
+#       upstream_tls:
+#         verify: true
+#         trusted_ca: /etc/cauterp/ca.pem
+#         server_name: backend.internal
+#         # client_cert: /etc/cauterp/client.pem
+#         # client_key:  /etc/cauterp/client.key
+
+# --- Access control (OPTIONAL, per location) --------------------------------
+# `allow` entries are all consulted before `deny` entries; the first match wins
+# and no match allows. `allow: [lan]` plus `deny: ["all"]` is an allowlist.
+# `basic_auth.users_file` holds `user:secret` lines where secret is a hex SHA-256
+# or `{plain}password` for testing. `max_body_bytes` answers 413 above the cap
+# (0 rejects any declared body). `add_header` overwrites backend values and is
+# applied to every response the location produces.
+#
+#   locations:
+#     - path: /admin
+#       proxy_pass: "http://127.0.0.1:9000"
+#       allow: ["10.0.0.0/8"]
+#       deny: ["all"]
+#       basic_auth: { realm: "admin", users_file: /etc/cauterp/users }
+#       max_body_bytes: 1048576
+#       add_header: { X-Frame-Options: DENY }
+
+# --- Per-location rate limit (OPTIONAL) -------------------------------------
+# A token bucket applied after the location matches. `key` decides what the
+# bucket is counted per: ip (default), domain (per requested host), or location
+# (one bucket for everyone). `status` is 429 (default) or 503; both send
+# Retry-After: 1.
+#
+#   locations:
+#     - path: /api
+#       proxy_pass: "http://127.0.0.1:5000"
+#       limit_req: { rps: 20, burst: 40, key: ip, status: 429 }
+
+# --- Static files (OPTIONAL) ------------------------------------------------
+# `root` must be an absolute path; every `..` segment is a 404 and a resolved
+# file outside the root is a miss. `index` names are plain file names.
+# `spa: true` serves the index for an unmatched path (history-API fallback);
+# `autoindex: true` renders a directory listing when there is no index.
+#
+#   locations:
+#     - path: /
+#       root: /srv/www/site
+#       index: [index.html]
+#       spa: false
+#       autoindex: false
+
+# --- Error pages (OPTIONAL, per domain) -------------------------------------
+# Status code -> absolute file path. Applied to local 404s (a location miss, a
+# static miss, a `return: 404`) and to upstream 500/502/503/504; a backend's own
+# 4xx is never replaced. Content-Type comes from the extension.
+#
+#   domains:
+#     - name: static.example.com
+#       error_page: { "404": /srv/www/404.html, "502": /srv/www/502.html }
+
+# --- Per-domain TLS policy (OPTIONAL) ---------------------------------------
+# `min_version` is "1.2" (default) or "1.3". `alpn` accepts only h2 and
+# http/1.1. `client_auth` is none (default), request (verify if presented) or
+# require (abort the handshake without a valid client certificate), and
+# `client_ca` is required exactly when client_auth is not none.
+#
+# A `*.example.com` name matches exactly one label, an exact name always beats
+# a wildcard, and among patterns the longest suffix wins.
+#
+#   domains:
+#     - name: "*.example.com"
+#       cert_path: /etc/cauterp/wild/fullchain.pem
+#       key_path: /etc/cauterp/wild/privkey.pem
+#       tls:
+#         min_version: "1.2"
+#         alpn: ["h2", "http/1.1"]
+#         client_auth: require
+#         client_ca: /etc/cauterp/client-ca.pem
 
 # --- X-Forwarded-Host / X-Forwarded-Port (optional, opt-in per domain) -------
 # By default both are stripped on every proxied request (so a client cannot
@@ -87,9 +209,12 @@
 #         proxy_pass: "http://127.0.0.1:5000"
 
 # --- Reserved service domain (OPTIONAL: proxy answers it itself) -------------
-# A `service` section reserves a domain that the proxy serves itself (built-in
-# routes — a future dashboard, /health), forwarding to NO backend. Today every
-# request to it returns a small hello-world page as a placeholder.
+# A `service` section reserves a domain that the proxy serves itself, forwarding
+# to NO backend. It serves the observability surface: GET /metrics (Prometheus
+# text), GET /health (200 ok), GET /status (JSON), and a hello page at `/`.
+# Anything else is 404. `metrics: false` turns off /metrics and /status but
+# leaves /health; metrics_path and health_path may be moved, but neither may be
+# `/` or `/status`.
 #
 # `name` is the reserved hostname. It needs a certificate like any server,
 # loaded from <certs_dir>/<name>/{fullchain,privkey}.pem (or explicit
@@ -100,17 +225,22 @@
 # request whose host matches no configured domain (the `default` catch-all, or
 # fail-closed if there is no `default`) is answered by the service page instead
 # of a backend. When true, a configured `default` backend is shadowed for the
-# "no domain" path.
+# "no domain" path. `name` is required: it is the host the handlers are served
+# on, and `reserve_default` only adds the no-domain route to it.
 #
 #   service:
 #     name: service.local
 #     reserve_default: false
+#     metrics: true
+#     metrics_path: /metrics
+#     health_path: /health
 #     # cert_path: /etc/certs/service.local/fullchain.pem
 #     # key_path: /etc/certs/service.local/privkey.pem
 
 # --- Upstream TLS (optional: speak https:// to a backend) ------------------
 # A backend may be spoken to over TLS instead of plain HTTP. Use an `https://`
-# URL in `proxy_pass`:
+# URL in `proxy_pass` and, if it needs more than system roots, an `upstream_tls`
+# table (see the upstream group example above):
 #
 #   domains:
 #     - name: app.example.com
@@ -119,7 +249,8 @@
 #
 # This is independent of the frontend TLS termination, which always uses the
 # per-domain cert under certs/<domain>/. The backend is spoken to as HTTP/1.1
-# over TLS (verification on, system roots, no mTLS, no SNI override).
+# over TLS. With no `upstream_tls` table, verification is on against the system
+# roots (no custom CA, no mTLS, no SNI override).
 
 # A fake domain for local testing. Point it at a backend you control, e.g.:
 #   python3 -m http.server 8080
