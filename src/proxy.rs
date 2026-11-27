@@ -21,14 +21,17 @@
 //! behaviour (close, no error page, nothing identifying). See the README for
 //! the precise semantics and current limitations of this 444 approximation.
 //!
-//! On a match, the request URI is rewritten to point at the per-domain backend
-//! and forwarded via rama's `EasyHttpWebClient`. The original `Host` header
-//! is preserved so the backend sees the public domain name, not the loopback
-//! backend address. The request is also normalized down to HTTP/1.1 before
-//! forwarding: we may negotiate HTTP/2 with the client (ALPN advertises `h2`
-//! first), but backends are plain HTTP/1.1 and cannot speak h2c, so an
-//! un-normalized `Version::HTTP_2` request would be rejected by the backend
-//! as a frame-size error.
+//! On a match, the request URI is rewritten to point at one member of the
+//! location's upstream group and forwarded via rama's `EasyHttpWebClient`. The
+//! member is chosen per request (weighted round robin, least-connections or a
+//! client-IP hash — see [`crate::upstream`]), a transport failure can try the
+//! next member when the request is replayable, and a member that keeps failing
+//! is parked for a while. The original `Host` header is preserved so the backend
+//! sees the public domain name, not the loopback backend address. The request is
+//! also normalized down to HTTP/1.1 before forwarding: we may negotiate HTTP/2
+//! with the client (ALPN advertises `h2` first), but backends are plain HTTP/1.1
+//! and cannot speak h2c, so an un-normalized `Version::HTTP_2` request would be
+//! rejected by the backend as a frame-size error.
 
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -41,6 +44,7 @@ use arc_swap::ArcSwap;
 use pin_project_lite::pin_project;
 use rama::bytes::{Buf, Bytes};
 use rama::error::BoxError;
+use rama::error::ErrorContext as _;
 use rama::error::extra::OpaqueError;
 use rama::extensions::{Extensions, ExtensionsRef};
 use rama::http::body::{Frame, SizeHint};
@@ -62,10 +66,18 @@ use rama::net::stream::SocketInfo;
 use rama::rt::Executor;
 use rama::service::BoxService;
 use rama::tls::SecureTransport;
-use rama::tls::client::TlsClientConfig;
+use rama::tls::client::{ClientAuth, ClientAuthData, ServerVerifyMode, TlsClientConfig};
+use rama::tls::rustls::client::RustlsClientConfigExt as _;
+use rama::tls::rustls::dep::rustls::client::WebPkiServerVerifier;
+use rama::tls::rustls::dep::rustls::crypto::CryptoProvider;
+use rama::tls::rustls::dep::rustls::pki_types::pem::PemObject as _;
+use rama::tls::rustls::dep::rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rama::tls::rustls::dep::rustls::{ClientConfig, RootCertStore};
 use rama::{Layer, Service};
 
 use serde::Deserialize;
+
+use crate::upstream::{Selection, Strategy, UpstreamGroup, UpstreamMember, UpstreamTls};
 
 /// Resolve the client IP for a proxied request: prefer the PROXY-protocol
 /// address (a `Forwarded` extension inserted by rama's HaProxy layer, when
@@ -91,24 +103,32 @@ fn client_ip(req: &Request) -> Option<std::net::IpAddr> {
 
 /// One entry in a domain's `locations` list — an nginx-style `location`
 /// block: a URL path prefix and what to do with requests that match it.
-/// Exactly one of `proxy_pass` / `return` selects the action:
+/// Exactly one of `proxy_pass` / `upstreams` / `return` selects the action:
 ///
 ///   - `proxy_pass: "http://127.0.0.1:8080"` (or `https://host:port`)
-///     forwards the request to that backend. The URL **scheme** differentiates
+///     forwards the request to that one backend. The URL **scheme** differentiates
 ///     plain HTTP from TLS, and the **port is part of the URL** — no separate
 ///     sub-table needed. The path and query are forwarded unchanged, and the
 ///     original `Host` header (the public domain) is preserved.
+///   - `upstreams: [{ proxy_pass: … , weight: 3 }, …]` forwards across several
+///     backends, balanced by `strategy`. A single `proxy_pass` is the shorthand
+///     for a one-member group, so both shapes take the same send path (including
+///     retries and passive health).
 ///   - `return: 404` answers the request directly with that HTTP status and
 ///     an empty body — nginx's `return 404;`.
 ///   - `return: { status: 301, location: "https://elsewhere/" }` answers
 ///     with a redirect — nginx's `return 301 https://elsewhere/;`.
 ///
+/// `strategy`, `retries` and `upstream_tls` are location-level settings for the
+/// upstream group; they are meaningless on a `return` location and are rejected
+/// there. See [`crate::upstream`] for what each of them does.
+///
 /// `path` defaults to `/` (matches everything) when omitted. Matching is a
 /// segment-boundary prefix match (longest wins): `/api` matches `/api` and
 /// `/api/...` but not `/api-v2`. The path is normalized at config-load time
 /// (leading `/`, no trailing `/` except the root `/`) and the location is
-/// resolved into a [`ResolvedLocation`] there (the `proxy_pass` URL is parsed
-/// once into an [`Action::Proxy`]).
+/// resolved into a [`ResolvedLocation`] there: the upstream URLs are parsed once
+/// into an [`UpstreamGroup`], so per-request work is selection only.
 ///
 /// Unknown keys are a parse error, so a misspelled `proxy_pas` or `retrun` is
 /// reported with the field name instead of being silently dropped — a location
@@ -123,14 +143,32 @@ pub struct Location {
     /// Backend to forward matching requests to, as a full URL:
     /// `http://host:port` (plain HTTP) or `https://host:port` (TLS). The
     /// scheme selects the upstream protocol; the port is part of the URL.
-    /// Mutually exclusive with [`Location::return_`].
+    /// Mutually exclusive with [`Location::upstreams`] and [`Location::return_`].
     #[serde(default)]
     pub proxy_pass: Option<String>,
+    /// Several backends to balance across — the alternative to a single
+    /// [`Location::proxy_pass`], which is shorthand for a one-member list.
+    /// Mutually exclusive with `proxy_pass` and `return_`.
+    #[serde(default)]
+    pub upstreams: Option<Vec<crate::upstream::UpstreamMemberConfig>>,
+    /// How to spread requests across the members. Defaults to round robin.
+    #[serde(default)]
+    pub strategy: Option<Strategy>,
+    /// Extra attempts on another member when a member fails at the transport
+    /// level and the request can be replayed. Defaults to 0; capped at
+    /// [`crate::upstream::MAX_RETRIES`].
+    #[serde(default)]
+    pub retries: Option<u8>,
+    /// TLS settings for the `https://` members: verification, extra trust
+    /// anchors, SNI override, and a client certificate.
+    #[serde(default)]
+    pub upstream_tls: Option<UpstreamTls>,
     /// Answer the request directly (no backend) — nginx's `return`. Either a
     /// bare status code (`return: 404`) or a redirect table
     /// (`return: { status: 301, location: "https://..." }`). Mutually
-    /// exclusive with [`Location::proxy_pass`]. Renamed to the config key
-    /// `return` (a Rust keyword, hence the `_` suffix on the field) via serde.
+    /// exclusive with [`Location::proxy_pass`] and [`Location::upstreams`].
+    /// Renamed to the config key `return` (a Rust keyword, hence the `_`
+    /// suffix on the field) via serde.
     #[serde(default, rename = "return")]
     pub return_: Option<Return>,
 }
@@ -171,10 +209,12 @@ pub struct ResolvedLocation {
 /// The resolved action for a matched location.
 #[derive(Debug, Clone)]
 pub enum Action {
-    /// Forward to a backend. `https` selects TLS vs plain HTTP (taken from the
-    /// `proxy_pass` URL scheme); `authority` is the `host:port` from that URL
-    /// (the connection target and the access-log `backend` field).
-    Proxy { https: bool, authority: String },
+    /// Forward to a backend. The `Arc` is shared by every request that resolves
+    /// this location, which is what makes the group's balancing state — the
+    /// round-robin cursor, per-member in-flight counts, and passive health —
+    /// survive between requests (and only until the next SIGHUP, which rebuilds
+    /// the whole routing table from the new config).
+    Proxy { group: Arc<UpstreamGroup> },
     /// Answer directly: a status and an optional `Location` header (redirect).
     /// Not proxied, so no access-log `backend`.
     Return {
@@ -185,52 +225,55 @@ pub enum Action {
 
 /// Resolve a raw [`Location`] (parsed from the config) into a [`ResolvedLocation`],
 /// given its already-normalized path. Validates:
-///   - exactly one of `proxy_pass` / `return` is set;
-///   - `proxy_pass` is a `http://` or `https://` URL with a non-empty host
-///     (the `host:port` authority — the port is part of the URL, the scheme
-///     selects plain HTTP vs TLS);
+///   - exactly one of `proxy_pass` / `upstreams` / `return` is set, and the
+///     upstream-only knobs (`strategy`, `retries`, `upstream_tls`) appear only
+///     on an upstream location;
+///   - every upstream URL is a `http://` or `https://` URL with a non-empty host
+///     and no path (the port is part of the URL, the scheme selects plain HTTP
+///     vs TLS);
+///   - the group as a whole is usable: at least one member, weights ≥ 1,
+///     `retries` within the cap, and no `upstream_tls` table without an `https`
+///     member (see [`crate::upstream::UpstreamGroup::new`]);
 ///   - `return` statuses are valid HTTP status codes (100–599).
 pub fn resolve_location(
     loc: &Location,
     normalized_path: &str,
 ) -> Result<ResolvedLocation, BoxError> {
-    let action = match (&loc.proxy_pass, &loc.return_) {
-        (Some(url), None) => {
-            // Parse `scheme://authority` — the constrained `proxy_pass` form.
-            // The scheme selects TLS (https) vs plain HTTP (http); the
-            // authority (host[:port]) is the connection target. A trailing `/`
-            // (or anything after the authority) is rejected so `proxy_pass`
-            // stays a backend address, not a URL with a path prefix — the
-            // request's own path is always forwarded unchanged.
-            let (https, authority) = if let Some(rest) = url.strip_prefix("https://") {
-                (true, rest)
-            } else if let Some(rest) = url.strip_prefix("http://") {
-                (false, rest)
-            } else {
-                return Err(format!(
-                    "location proxy_pass {url:?}: missing scheme (use http:// or https://)"
-                )
-                .into());
-            };
-            let authority = authority.trim_end_matches('/');
-            if authority.is_empty() {
-                return Err(format!(
-                    "location proxy_pass {url:?}: missing host (use http://host:port)"
-                )
-                .into());
-            }
-            if authority.contains('/') {
-                return Err(format!(
-                    "location proxy_pass {url:?}: a path is not allowed in proxy_pass \
-                     (the request path is forwarded unchanged); use `http://host:port` only"
-                )
-                .into());
-            }
-            Action::Proxy {
-                https,
-                authority: authority.to_string(),
-            }
+    let members = match (&loc.proxy_pass, &loc.upstreams) {
+        (Some(_), Some(_)) => {
+            return Err(
+                "location: set either `proxy_pass` or `upstreams`, not both — a single \
+                 `proxy_pass` is the one-member form of `upstreams`"
+                    .into(),
+            );
         }
+        (Some(url), None) => Some(vec![resolve_member(url, 1)?]),
+        (None, Some(list)) => {
+            if list.is_empty() {
+                return Err(
+                    "location upstreams: at least one member is required (omit `upstreams` \
+                     and use `proxy_pass` for a single backend)"
+                        .into(),
+                );
+            }
+            let mut members = Vec::with_capacity(list.len());
+            for member in list {
+                members.push(resolve_member(&member.proxy_pass, member.weight)?);
+            }
+            Some(members)
+        }
+        (None, None) => None,
+    };
+
+    let action = match (members, &loc.return_) {
+        (Some(members), None) => Action::Proxy {
+            group: Arc::new(UpstreamGroup::new(
+                members,
+                loc.strategy.unwrap_or_default(),
+                loc.retries.unwrap_or(0),
+                loc.upstream_tls.clone(),
+            )?),
+        },
         (None, Some(ret)) => match ret {
             Return::Status(s) => {
                 validate_status(*s)?;
@@ -253,16 +296,66 @@ pub fn resolve_location(
             }
         },
         (Some(_), Some(_)) => {
-            return Err("location: set either `proxy_pass` or `return`, not both".into());
+            return Err(
+                "location: set either an upstream (`proxy_pass`/`upstreams`) or `return`, \
+                 not both"
+                    .into(),
+            );
         }
         (None, None) => {
-            return Err("location: must set either `proxy_pass` or `return`".into());
+            return Err("location: must set either `proxy_pass`, `upstreams` or `return`".into());
         }
     };
+
+    if matches!(action, Action::Return { .. })
+        && (loc.strategy.is_some() || loc.retries.is_some() || loc.upstream_tls.is_some())
+    {
+        return Err(
+            "location: `strategy`, `retries` and `upstream_tls` only apply to an upstream \
+             (`proxy_pass`/`upstreams`), not to `return`"
+                .into(),
+        );
+    }
+
     Ok(ResolvedLocation {
         path: normalized_path.to_string(),
         action,
     })
+}
+
+/// Parse one upstream URL (`http://host:port` or `https://host:port`) into a
+/// group member. Shared by `proxy_pass` and `upstreams` so both spellings get
+/// exactly the same restrictions.
+fn resolve_member(url: &str, weight: u32) -> Result<UpstreamMember, BoxError> {
+    // The scheme selects TLS (https) vs plain HTTP (http); the authority
+    // (host[:port]) is the connection target. A trailing `/` (or anything after
+    // the authority) is rejected so an upstream stays a backend address, not a
+    // URL with a path prefix — the request's own path is always forwarded
+    // unchanged.
+    let (https, authority) = if let Some(rest) = url.strip_prefix("https://") {
+        (true, rest)
+    } else if let Some(rest) = url.strip_prefix("http://") {
+        (false, rest)
+    } else {
+        return Err(format!(
+            "location proxy_pass {url:?}: missing scheme (use http:// or https://)"
+        )
+        .into());
+    };
+    let authority = authority.trim_end_matches('/');
+    if authority.is_empty() {
+        return Err(
+            format!("location proxy_pass {url:?}: missing host (use http://host:port)").into(),
+        );
+    }
+    if authority.contains('/') {
+        return Err(format!(
+            "location proxy_pass {url:?}: a path is not allowed in proxy_pass \
+             (the request path is forwarded unchanged); use `http://host:port` only"
+        )
+        .into());
+    }
+    Ok(UpstreamMember::new(https, authority.to_string(), weight))
 }
 
 fn validate_status(s: u16) -> Result<(), BoxError> {
@@ -336,6 +429,17 @@ pub type ServiceMap = Arc<ArcSwap<Option<crate::ServiceConfig>>>;
 struct AccessInfo {
     domain: String,
     backend: String,
+}
+
+/// Which of a group's two backend clients a request goes through.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClientMode {
+    /// The pooled client — the normal path, where backend connections are
+    /// reused via keepalive.
+    Pooled,
+    /// The non-pooled client, for an upgrade handshake whose `101` takes the
+    /// connection out of the HTTP stack (see [`upgrade_proxy_layer`]).
+    Upgrade,
 }
 
 // ---------------------------------------------------------------------------
@@ -523,6 +627,134 @@ pub fn build_backend_client(exec: Executor) -> Result<BackendClient, BoxError> {
         .build_client()
         .boxed();
     Ok(client)
+}
+
+/// Build the client for a group that configures its own backend TLS.
+///
+/// A group with no `upstream_tls` (or one whose table is all defaults) never
+/// gets here — it uses the process-wide client above. The split is deliberate:
+/// a pool keys connections by authority alone, so a connection built with one
+/// TLS configuration must not be handed to a request that asked for another.
+/// One client per distinctly-configured group therefore, still pooled, still one
+/// client for the life of the group.
+///
+/// `pooled` picks the same two shapes as the rest of this module: ordinary
+/// requests reuse connections through the default pool, while an upgrade
+/// handshake gets a client with no pool at all (a `101` would otherwise leave a
+/// dead connection behind in it; see [`upgrade_proxy_layer`]).
+///
+/// The client is built on first use rather than at config load, because config
+/// loading (`--validate` included) happens before a runtime exists and must not
+/// construct HTTP clients. It therefore spawns its connection tasks on rama's
+/// default executor rather than the listener's graceful one: those tasks keep a
+/// live request alive and die with the process at shutdown, while the requests
+/// awaiting them are still covered by the drain.
+pub(crate) fn build_group_client(
+    tls: &UpstreamTls,
+    pooled: bool,
+) -> Result<BackendClient, BoxError> {
+    let builder = EasyHttpWebClient::connector_builder()
+        .with_default_transport_connector()
+        .with_default_dns_connector()
+        .with_tls_proxy_support_using_rustls()
+        .with_proxy_support()
+        .with_tls_support_using_rustls(upstream_tls_config(tls)?)
+        .with_default_http_connector(Executor::default());
+    if pooled {
+        Ok(builder
+            .try_with_default_connection_pool()?
+            .build_client()
+            .boxed())
+    } else {
+        Ok(builder.build_client().boxed())
+    }
+}
+
+/// Translate an `upstream_tls` table into rama's backend-agnostic TLS config.
+///
+/// Every knob only ever *adds* trust or identity. Nothing here can weaken the
+/// default beyond the one explicit `verify: false`, which is itself rejected in
+/// combination with `trusted_ca` because adding anchors while verifying nothing
+/// is a contradiction, not a configuration.
+fn upstream_tls_config(tls: &UpstreamTls) -> Result<TlsClientConfig, BoxError> {
+    let mut config = TlsClientConfig::default_http();
+    if !tls.verify {
+        config = config.with_server_verify(ServerVerifyMode::Disable);
+    }
+    if let Some(name) = &tls.server_name {
+        config = config.with_server_name(
+            name.parse()
+                .map_err(|e| format!("upstream_tls server_name {name:?}: {e}"))?,
+        );
+    }
+    if let (Some(cert_path), Some(key_path)) = (&tls.client_cert, &tls.client_key) {
+        config = config.with_client_auth(ClientAuth::Single(ClientAuthData {
+            private_key: pem_private_key(key_path)?,
+            cert_chain: pem_cert_chain(cert_path)?,
+        }));
+    }
+    if let Some(ca_path) = &tls.trusted_ca {
+        let anchors = pem_cert_chain(ca_path)?;
+        config = config.with_modify_rustls_config(move |client_config| {
+            add_trust_anchors(client_config, anchors)
+        });
+    }
+    Ok(config)
+}
+
+/// Add configuration-supplied trust anchors to an already-built rustls client
+/// config, keeping the process-wide roots: `trusted_ca` is for a backend the
+/// public roots do not cover (an internal CA), not a replacement for them.
+///
+/// This runs as rama's last step of the client-config build, after the crypto
+/// provider is installed and after `verify: false` (which installs a verifier
+/// that verifies nothing) would have been applied — so a fresh verifying
+/// verifier here is only ever installed on top of a verifying config.
+fn add_trust_anchors(
+    mut config: ClientConfig,
+    anchors: Vec<CertificateDer<'static>>,
+) -> Result<ClientConfig, BoxError> {
+    let defaults = rama::tls::rustls::client::client_root_certs();
+    let mut roots = RootCertStore::empty();
+    roots.roots.extend(defaults.roots.iter().cloned());
+    let (added, ignored) = roots.add_parsable_certificates(anchors);
+    if added == 0 {
+        return Err(
+            "upstream_tls trusted_ca: no certificate in the file is a usable trust anchor".into(),
+        );
+    }
+    tracing::debug!(
+        added,
+        ignored,
+        total = roots.roots.len(),
+        "upstream TLS: extended the client trust anchors",
+    );
+    let provider = CryptoProvider::get_default()
+        .cloned()
+        .ok_or("upstream_tls trusted_ca: no rustls crypto provider is installed")?;
+    let verifier = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider)
+        .build()
+        .map_err(|e| format!("upstream_tls trusted_ca: build certificate verifier: {e}"))?;
+    config.dangerous().set_certificate_verifier(verifier);
+    Ok(config)
+}
+
+/// Read a PEM certificate chain (or CA bundle) from disk as DER.
+fn pem_cert_chain(path: &str) -> Result<Vec<CertificateDer<'static>>, BoxError> {
+    let bytes = std::fs::read(path).context(format!("read PEM file {path}"))?;
+    let chain: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&bytes)
+        .collect::<Result<Vec<_>, _>>()
+        .context(format!("parse PEM certificates in {path}"))?;
+    if chain.is_empty() {
+        return Err(format!("PEM file {path}: no CERTIFICATE section found").into());
+    }
+    Ok(chain)
+}
+
+/// Read a PEM private key from disk.
+fn pem_private_key(path: &str) -> Result<PrivateKeyDer<'static>, BoxError> {
+    let bytes = std::fs::read(path).context(format!("read PEM file {path}"))?;
+    PrivateKeyDer::from_pem_slice(&bytes).context(format!("parse PEM private key in {path}"))
 }
 
 // ---------------------------------------------------------------------------
@@ -727,7 +959,10 @@ impl Service<Request> for UpgradeProxyResponder {
         // everything a normal proxied request gets. We call it directly
         // (bypassing the access-log body wrapping, which is meaningless for an
         // upgrade: there is no HTTP body to count).
-        let (resp, _access) = self.proxy.serve_inner_with(req, &self.client).await;
+        let (resp, _access) = self
+            .proxy
+            .serve_inner_with(req, &self.client, ClientMode::Upgrade)
+            .await;
 
         // Validate the backend agreed to upgrade. h1: 101 Switching Protocols.
         // h2 extended-CONNECT: 200 OK (RFC 8441 §4.3). Anything else means the
@@ -993,20 +1228,23 @@ impl ProxyService {
     /// (444) return `(close_444(), None)` and are logged at WARN here rather than
     /// producing an access-log entry.
     async fn serve_inner(&self, req: Request) -> (Response, Option<AccessInfo>) {
-        self.serve_inner_with(req, &self.client).await
+        self.serve_inner_with(req, &self.client, ClientMode::Pooled)
+            .await
     }
 
-    /// [`Self::serve_inner`] with an explicit backend client.
+    /// [`Self::serve_inner`] with an explicit backend client and pool mode.
     ///
-    /// Upgrade handshakes pass a dedicated **non-pooled** client: a `101`
-    /// detaches the backend connection from the HTTP stack, but the shared pool
-    /// would still hand that dead connection to the next request (a `502`). The
-    /// non-pooled client keeps the upgraded connection out of the pool. See
-    /// [`upgrade_proxy_layer`].
+    /// `client` is the fallback for groups that configure no TLS of their own —
+    /// the shared pooled client for ordinary requests, a dedicated **non-pooled**
+    /// one for upgrade handshakes: a `101` detaches the backend connection from
+    /// the HTTP stack, but the shared pool would still hand that dead connection
+    /// to the next request (a `502`). See [`upgrade_proxy_layer`]. A group with
+    /// its own TLS options supplies its own client in either mode.
     async fn serve_inner_with(
         &self,
         req: Request,
         client: &BackendClient,
+        mode: ClientMode,
     ) -> (Response, Option<AccessInfo>) {
         // SNI as negotiated by the TLS handshake. The acceptor stored the parsed
         // ClientHello into `SecureTransport` (see `with_store_client_hello` in
@@ -1201,13 +1439,13 @@ impl ProxyService {
         let forward_host = route_cfg.forward_host;
         let forward_port = route_cfg.forward_port;
         // Resolve the location for this path (longest matching prefix), then
-        // either answer directly (`return`) or forward to its `proxy_pass`
-        // backend. `select_location` borrows `route_cfg`; we extract owned
-        // values (the action) so the borrow ends before the await below,
-        // keeping the future Send.
-        let (https, backend) = match route_cfg.select_location(&path) {
+        // either answer directly (`return`) or forward to a member of its
+        // upstream group. `select_location` borrows `route_cfg`; the group is
+        // `Arc`-cloned out so the borrow ends before the await below, keeping
+        // the future Send.
+        let group = match route_cfg.select_location(&path) {
             Some(loc) => match &loc.action {
-                Action::Proxy { https, authority } => (*https, authority.clone()),
+                Action::Proxy { group } => Arc::clone(group),
                 Action::Return { status, location } => {
                     // nginx `return`: answer directly (not proxied → no access
                     // log entry). Logged at INFO like the reserved service path.
@@ -1221,19 +1459,62 @@ impl ProxyService {
                 return (return_response(404, None), None);
             }
         };
+        // Own the request path (the borrow of `req` ends here) and keep the
+        // query, because a retry builds a fresh URI for a different member.
+        let path = path.to_string();
+        let query = req.uri().query().map(str::to_string);
 
-        // Rewrite the URI to target the backend, preserving method / path /
-        // query / headers / body. The scheme comes from the `proxy_pass` URL
+        // The HTTP client this group is sent through: the shared pooled client
+        // unless the group carries TLS options of its own, in which case it has
+        // its own pool (see `UpstreamGroup::pooled_client`). An upgrade
+        // handshake asks for the non-pooled variant for the same reason the
+        // layer keeps one (see [`upgrade_proxy_layer`]).
+        let group_client = match mode {
+            ClientMode::Pooled => group.pooled_client(client),
+            ClientMode::Upgrade => group.upgrade_client(client),
+        };
+        let group_client = match group_client {
+            Ok(client) => client,
+            Err(e) => {
+                tracing::error!(error = %e, %domain, "failed to build the upstream TLS client");
+                let backend = group.authority(0).to_string();
+                return (bad_gateway(), Some(AccessInfo { domain, backend }));
+            }
+        };
+
+        // Pick the member for the first attempt. The choice is made before the
+        // URI rewrite because `adapt_request_version` below needs an authority
+        // in the URI (an h2 request carries none and no `Host` header).
+        let first = match group.select(&Selection {
+            peer_ip,
+            domain: &domain,
+            now: Instant::now(),
+            exclude: &[],
+        }) {
+            Some(idx) => idx,
+            None => {
+                tracing::error!(
+                    %domain,
+                    members = group.member_count(),
+                    "upstream group has no member to select",
+                );
+                return (
+                    bad_gateway(),
+                    Some(AccessInfo {
+                        domain,
+                        backend: String::new(),
+                    }),
+                );
+            }
+        };
+        let mut backend = group.authority(first).to_string();
+
+        // Rewrite the URI to target the member, preserving method / path /
+        // query / headers / body. The scheme comes from the member's URL
         // (`https://` → TLS, `http://` → plain HTTP); the authority (host:port)
         // is taken verbatim from that URL.
-        let scheme = if https { "https" } else { "http" };
-        let query = req.uri().query_or_empty();
-        let upstream = if query.is_empty() {
-            format!("{scheme}://{backend}{path}")
-        } else {
-            format!("{scheme}://{backend}{path}?{query}")
-        };
         let mut req = req;
+        let upstream = upstream_uri(group.https(first), &backend, &path, query.as_deref());
         match upstream.parse() {
             Ok(uri) => *req.uri_mut() = uri,
             Err(e) => {
@@ -1325,37 +1606,116 @@ impl ProxyService {
         // downstream client sees the same `Request<Body>` type. (The hard size
         // cap is applied earlier, as a `BodyLimitLayer` around this service.)
         //
-        // A request that is safe to send twice can be replayed, so keep its
-        // parts: if the pooled connection turns out to be one the backend
-        // closed while it sat idle, the request is retried once on a fresh
-        // connection instead of surfacing a `502`. Only idempotent methods
-        // qualify — replaying a POST could duplicate a side effect at the
-        // backend — and only when the body is already complete, since a
-        // partially consumed stream cannot be sent again.
+        // A request that is safe to send twice can be replayed, so keep what a
+        // retry has to reproduce: method, wire version and the final header set
+        // (Host and X-Forwarded-* included). Only idempotent methods qualify —
+        // replaying a POST could duplicate a side effect at the backend — and
+        // only when the body is already complete, since a partially consumed
+        // stream cannot be sent again. The URI is not kept: it names the member,
+        // and a retry deliberately targets another one.
         let replay =
-            (req.body().is_end_stream() && is_idempotent(req.method())).then(|| req.clone_parts());
+            (req.body().is_end_stream() && is_idempotent(req.method())).then(|| ReplayTemplate {
+                method: req.method().clone(),
+                version: req.version(),
+                headers: req.headers().clone(),
+            });
         let req = req.map(|b| self.idle_timeout_body(b));
 
-        // Reuse the shared, pooled client (keepalive across requests) and cap
-        // the wait for a backend response with a wall-clock deadline. A backend
-        // that accepts the connection but never responds (or is unreachable)
-        // would otherwise hold this worker indefinitely — a trivial DoS.
-        // `client.serve` returns once response *headers* arrive; the response
-        // body is then streamed back to the client and is itself capped by an
-        // idle timeout (below) so a backend that trickles the body can't hold
-        // the client connection open either.
-        let mut result = tokio::time::timeout(self.backend_timeout, client.serve(req)).await;
+        // One wall-clock deadline covers the whole attempt sequence (the first
+        // attempt and every retry). A backend that accepts the connection but
+        // never responds — or is unreachable — must not hold this worker, and a
+        // retry must not multiply the time the client waits: `--backend-timeout-secs`
+        // is the budget for getting an answer, not per attempt. `client.serve`
+        // returns once response *headers* arrive; the response body is then
+        // streamed back to the client and is itself capped by an idle timeout
+        // (above) so a backend that trickles the body can't hold the client
+        // connection open either.
+        //
+        // Because `serve` resolves at the response head, an error here means the
+        // response never started streaming — nothing has been committed to the
+        // client, so trying another member is safe.
+        let deadline = Instant::now() + self.backend_timeout;
+        let mut attempted: Vec<usize> = vec![first];
+        let mut result = attempt(&group, group_client, first, req, deadline).await;
+        record_outcome(&group, first, &result);
+
+        // Repair a keepalive artifact before blaming the member for it: a pooled
+        // connection may have been closed by the backend while it sat idle, and
+        // the failure only shows when this request is written to it. That is not
+        // a backend fault and it is not what `retries` is for, so the replay
+        // happens once, always, on a fresh connection to the same member — the
+        // reason a routine backend restart does not surface as a 502 with
+        // `retries: 0`.
         if let Ok(Err(err)) = &result
-            && let Some(parts) = replay
             && is_stale_connection_error(err)
+            && let Some(replay) = &replay
         {
+            let uri = upstream_uri(group.https(first), &backend, &path, query.as_deref());
+            match replay.build(&uri) {
+                Ok(retry) => {
+                    tracing::debug!(
+                        %domain,
+                        %backend,
+                        "pooled backend connection was closed; retrying on a fresh connection",
+                    );
+                    result = attempt(&group, group_client, first, retry, deadline).await;
+                    record_outcome(&group, first, &result);
+                }
+                Err(e) => tracing::error!(error = ?e, %domain, upstream = %uri, "bad upstream uri"),
+            }
+        }
+
+        for _ in 0..group.retries() {
+            // Only a transport failure is worth another member: the request
+            // never reached a backend application, either because the connection
+            // was dead or because it could not be established. Anything else (a
+            // malformed response, a body error) is a real backend fault and
+            // surfaces as 502/504.
+            let Ok(Err(err)) = &result else {
+                break;
+            };
+            if !is_transport_failure(err) {
+                break;
+            }
+            let Some(replay) = &replay else {
+                tracing::debug!(
+                    %domain,
+                    %backend,
+                    "backend transport failure on a request that cannot be replayed; not retrying",
+                );
+                break;
+            };
+            let Some(next) = group.select(&Selection {
+                peer_ip,
+                domain: &domain,
+                now: Instant::now(),
+                exclude: &attempted,
+            }) else {
+                break;
+            };
+            let uri = upstream_uri(
+                group.https(next),
+                group.authority(next),
+                &path,
+                query.as_deref(),
+            );
+            let retry = match replay.build(&uri) {
+                Ok(retry) => retry,
+                Err(e) => {
+                    tracing::error!(error = ?e, %domain, upstream = %uri, "bad upstream uri");
+                    break;
+                }
+            };
             tracing::debug!(
                 %domain,
-                %backend,
-                "pooled backend connection was closed; retrying on a fresh connection",
+                from = %backend,
+                to = %group.authority(next),
+                "backend transport failure; retrying on another member",
             );
-            let retry = Request::from_parts(parts, Body::empty());
-            result = tokio::time::timeout(self.backend_timeout, client.serve(retry)).await;
+            attempted.push(next);
+            backend = group.authority(next).to_string();
+            result = attempt(&group, group_client, next, retry, deadline).await;
+            record_outcome(&group, next, &result);
         }
 
         match result {
@@ -1501,13 +1861,13 @@ fn is_idempotent(method: &Method) -> bool {
 ///
 ///   - `ChannelClosed`: the connection task is already gone;
 ///   - `IncompleteMessage`: EOF before the response head;
-///   - `Io` with `ConnectionReset` / `BrokenPipe` / `UnexpectedEof`: the write
-///     to the dead socket failed.
+///   - `Io` with `ConnectionReset` / `ConnectionAborted` / `BrokenPipe` /
+///     `UnexpectedEof`: the write to the dead socket failed.
 ///
-/// All three mean the request never reached the backend, so replaying it on a
-/// fresh connection is safe. Anything else (a timeout, a parse error, a body
-/// error) is a real backend problem and must surface as a `502`/`504` rather
-/// than being silently retried.
+/// All three mean the request never reached the backend, so replaying it once on
+/// a fresh connection to the same member is safe — this is the keepalive
+/// artifact the proxy repairs unconditionally, independent of `retries`
+/// ([`is_transport_failure`] is the wider class that drives member failover).
 ///
 /// Matched on rama's error kinds and the underlying `io::ErrorKind` rather
 /// than the rendered message, which the crate documents as unspecified.
@@ -1530,6 +1890,111 @@ fn is_stale_connection_error(err: &OpaqueError) -> bool {
         err.source().is_some_and(matches)
     }
     matches(err)
+}
+
+/// Whether a backend error is a *transport* failure: the request provably never
+/// produced a response because the connection could not be used or could not be
+/// established.
+///
+/// That is [`is_stale_connection_error`] plus the failures of a connection that
+/// was never made at all — `ConnectionRefused` (nothing listening) and `TimedOut`
+/// (the connect did not complete), the shape a backend that has been restarted,
+/// stopped, or firewalled produces.
+///
+/// In every case nothing reached the backend application, so the request may go
+/// to another member (and may be replayed, when it is idempotent with a complete
+/// body). Anything else — a parse error, a body error — is a real backend fault
+/// and surfaces as a `502`/`504` rather than being retried.
+fn is_transport_failure(err: &OpaqueError) -> bool {
+    if is_stale_connection_error(err) {
+        return true;
+    }
+    fn matches(err: &(dyn std::error::Error + 'static)) -> bool {
+        if let Some(err) = err.downcast_ref::<std::io::Error>() {
+            return matches!(
+                err.kind(),
+                std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::TimedOut
+            );
+        }
+        err.source().is_some_and(matches)
+    }
+    matches(err)
+}
+
+/// The URI one attempt is sent to: the member's scheme and authority with the
+/// request's own path and query unchanged.
+fn upstream_uri(https: bool, authority: &str, path: &str, query: Option<&str>) -> String {
+    let scheme = if https { "https" } else { "http" };
+    match query {
+        Some(query) => format!("{scheme}://{authority}{path}?{query}"),
+        None => format!("{scheme}://{authority}{path}"),
+    }
+}
+
+/// Everything a retry has to reproduce: the parts of the request that are the
+/// same whichever member it goes to. The URI is not part of it (it names the
+/// member), and neither is the body (only an already-complete body is
+/// replayable, so a retry sends an empty one).
+///
+/// Extensions are deliberately not carried: `http::request::Parts` is not
+/// `Clone` (extensions are not cloneable), and a replayed request is a bare
+/// protocol request — the proxy-side extensions (`SecureTransport`,
+/// `SocketInfo`, `OnUpgrade`) mean nothing to the backend.
+struct ReplayTemplate {
+    method: Method,
+    version: Version,
+    headers: rama::http::HeaderMap,
+}
+
+impl ReplayTemplate {
+    /// Rebuild the request for `uri`, which names the retry's member.
+    fn build(&self, uri: &str) -> Result<Request, BoxError> {
+        let mut req = Request::builder()
+            .method(self.method.clone())
+            .version(self.version)
+            .body(Body::empty())?;
+        *req.uri_mut() = uri.parse()?;
+        *req.headers_mut() = self.headers.clone();
+        Ok(req)
+    }
+}
+
+/// One backend attempt's outcome: the client's own result, or a deadline miss.
+type AttemptResult = Result<Result<Response, OpaqueError>, tokio::time::error::Elapsed>;
+
+/// Send one attempt to member `idx` of `group`.
+///
+/// Holds the member's in-flight slot for exactly the span of the call, so
+/// `least_conn` sees the requests a member is actually serving. Passive health
+/// is recorded by [`record_outcome`], not here, because a stale pooled
+/// connection says nothing about the member's health.
+async fn attempt(
+    group: &UpstreamGroup,
+    client: &BackendClient,
+    idx: usize,
+    req: Request,
+    deadline: Instant,
+) -> AttemptResult {
+    let guard = group.enter(idx);
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let outcome = tokio::time::timeout(remaining, client.serve(req)).await;
+    drop(guard);
+    outcome
+}
+
+/// Feed one attempt's outcome into the member's passive health.
+///
+/// A response — any status — clears the failure streak. A stale pooled connection
+/// changes nothing: the connection was dead before this request tried to use it,
+/// so the member has not been shown to be unhealthy, and the replay on a fresh
+/// connection decides. Everything else (a failed connect, a timeout, a
+/// connection that broke before any response head) counts against the member.
+fn record_outcome(group: &UpstreamGroup, idx: usize, outcome: &AttemptResult) {
+    match outcome {
+        Ok(Ok(_)) => group.note_success(idx),
+        Ok(Err(err)) if is_stale_connection_error(err) => {}
+        _ => group.note_transport_failure(idx, Instant::now()),
+    }
 }
 
 /// nginx-style `return`: answer directly with a status (and an optional
@@ -1654,19 +2119,48 @@ fn header_value_or_dash(value: Option<&HeaderValue>) -> String {
 mod tests {
     use super::*;
 
+    /// A `Location` with every field at its default, for `..location()` updates.
+    fn location() -> Location {
+        Location {
+            path: "/".into(),
+            proxy_pass: None,
+            upstreams: None,
+            strategy: None,
+            retries: None,
+            upstream_tls: None,
+            return_: None,
+        }
+    }
+
+    /// Parse a location out of inline YAML, the way the config loader does.
+    fn location_from_yaml(yaml: &str) -> Result<Location, BoxError> {
+        serde_norway::from_str(yaml).map_err(|e| BoxError::from(format!("location yaml: {e}")))
+    }
+
+    /// Parse + resolve a location out of inline YAML.
+    fn resolve_yaml(yaml: &str) -> Result<ResolvedLocation, BoxError> {
+        resolve_location(&location_from_yaml(yaml)?, "/")
+    }
+
+    /// The group behind a resolved `Action::Proxy`, or panic.
+    fn group_of(resolved: &ResolvedLocation) -> &Arc<UpstreamGroup> {
+        match &resolved.action {
+            Action::Proxy { group } => group,
+            Action::Return { .. } => panic!("expected a Proxy action"),
+        }
+    }
+
     /// Build a `ResolvedLocation` that proxies `path` to `proxy_pass`.
     fn loc_proxy(path: &str, proxy_pass: &str) -> ResolvedLocation {
-        let https = proxy_pass.starts_with("https://");
-        let authority = proxy_pass
-            .split("://")
-            .nth(1)
-            .unwrap_or(proxy_pass)
-            .trim_end_matches('/')
-            .to_string();
-        ResolvedLocation {
-            path: path.to_string(),
-            action: Action::Proxy { https, authority },
-        }
+        resolve_location(
+            &Location {
+                path: path.into(),
+                proxy_pass: Some(proxy_pass.into()),
+                ..location()
+            },
+            path,
+        )
+        .expect("valid proxy location")
     }
 
     /// Build a `ResolvedLocation` that `return`s `status` (optional redirect).
@@ -1926,16 +2420,18 @@ mod tests {
     }
 
     #[test]
-    fn select_location_action_proxy_carries_scheme_and_authority() {
+    fn select_location_action_proxy_carries_a_one_member_group() {
         let c = rc_proxy(&[("/api", "https://10.0.0.5:8443")]);
         let loc = c.select_location("/api").expect("match");
-        match &loc.action {
-            Action::Proxy { https, authority } => {
-                assert!(*https, "https:// scheme -> https=true");
-                assert_eq!(authority, "10.0.0.5:8443");
-            }
-            Action::Return { .. } => panic!("expected Proxy action"),
-        }
+        let group = group_of(loc);
+        assert_eq!(
+            group.member_count(),
+            1,
+            "a lone proxy_pass is a one-member group"
+        );
+        assert!(group.https(0), "https:// member -> TLS");
+        assert_eq!(group.authority(0), "10.0.0.5:8443");
+        assert_eq!(group.retries(), 0);
     }
 
     #[test]
@@ -1959,41 +2455,41 @@ mod tests {
 
     #[test]
     fn resolve_location_parses_http_and_https() {
-        let http = Location {
-            path: "/".into(),
-            proxy_pass: Some("http://127.0.0.1:8080".into()),
-            return_: None,
-        };
-        let r = resolve_location(&http, "/").unwrap();
-        match r.action {
-            Action::Proxy { https, authority } => {
-                assert!(!https);
-                assert_eq!(authority, "127.0.0.1:8080");
-            }
-            Action::Return { .. } => panic!("expected Proxy"),
-        }
+        let http = resolve_location(
+            &Location {
+                proxy_pass: Some("http://127.0.0.1:8080".into()),
+                ..location()
+            },
+            "/",
+        )
+        .unwrap();
+        let http_group = group_of(&http);
+        assert!(!http_group.https(0));
+        assert_eq!(http_group.authority(0), "127.0.0.1:8080");
 
-        let https = Location {
-            path: "/".into(),
-            proxy_pass: Some("https://10.0.0.5:8443".into()),
-            return_: None,
-        };
-        let r = resolve_location(&https, "/").unwrap();
-        match r.action {
-            Action::Proxy { https, authority } => {
-                assert!(https);
-                assert_eq!(authority, "10.0.0.5:8443");
-            }
-            Action::Return { .. } => panic!("expected Proxy"),
-        }
+        let https = resolve_location(
+            &Location {
+                proxy_pass: Some("https://10.0.0.5:8443/".into()),
+                ..location()
+            },
+            "/",
+        )
+        .unwrap();
+        let https_group = group_of(&https);
+        assert!(https_group.https(0));
+        assert_eq!(
+            https_group.authority(0),
+            "10.0.0.5:8443",
+            "a trailing slash on the authority is stripped"
+        );
     }
 
     #[test]
     fn resolve_location_parses_return_status_and_redirect() {
         let s = Location {
             path: "/x".into(),
-            proxy_pass: None,
             return_: Some(Return::Status(404)),
+            ..location()
         };
         let r = resolve_location(&s, "/x").unwrap();
         match r.action {
@@ -2006,11 +2502,11 @@ mod tests {
 
         let redir = Location {
             path: "/old".into(),
-            proxy_pass: None,
             return_: Some(Return::Redirect {
                 status: 301,
                 location: "https://new.example.com/".into(),
             }),
+            ..location()
         };
         let r = resolve_location(&redir, "/old").unwrap();
         match r.action {
@@ -2024,46 +2520,137 @@ mod tests {
 
     #[test]
     fn resolve_location_rejects_both_or_neither() {
-        let both = Location {
-            path: "/".into(),
-            proxy_pass: Some("http://h:1".into()),
-            return_: Some(Return::Status(204)),
-        };
-        assert!(resolve_location(&both, "/").is_err());
-
-        let neither = Location {
-            path: "/".into(),
-            proxy_pass: None,
-            return_: None,
-        };
-        assert!(resolve_location(&neither, "/").is_err());
+        assert!(
+            resolve_yaml("proxy_pass: http://h:1\nreturn: 204").is_err(),
+            "an upstream and a return together"
+        );
+        assert!(
+            resolve_yaml("upstreams:\n  - proxy_pass: http://h:1\nreturn: 204").is_err(),
+            "an upstream group and a return together"
+        );
+        assert!(resolve_yaml("path: /").is_err(), "neither");
     }
 
     #[test]
     fn resolve_location_rejects_bad_scheme_or_missing_host() {
-        let ftp = Location {
-            path: "/".into(),
-            proxy_pass: Some("ftp://h:1".into()),
-            return_: None,
-        };
-        assert!(resolve_location(&ftp, "/").is_err());
-
-        let no_host = Location {
-            path: "/".into(),
-            proxy_pass: Some("http://".into()),
-            return_: None,
-        };
-        assert!(resolve_location(&no_host, "/").is_err());
+        assert!(resolve_yaml("proxy_pass: ftp://h:1").is_err());
+        assert!(resolve_yaml("proxy_pass: http://").is_err());
+        assert!(
+            resolve_yaml("upstreams:\n  - proxy_pass: h:1").is_err(),
+            "a member needs a scheme too"
+        );
     }
 
     #[test]
     fn resolve_location_rejects_bad_status() {
-        let bad = Location {
-            path: "/".into(),
-            proxy_pass: None,
-            return_: Some(Return::Status(99)),
-        };
-        assert!(resolve_location(&bad, "/").is_err());
+        assert!(resolve_yaml("return: 99").is_err());
+    }
+
+    // --- resolve_location: upstream groups ---------------------------------
+
+    #[test]
+    fn resolve_location_builds_a_group_from_upstreams() {
+        let resolved = resolve_yaml(
+            r#"
+path: /
+upstreams:
+  - proxy_pass: "http://10.0.0.1:8080"
+  - proxy_pass: "https://10.0.0.2:8443"
+    weight: 3
+strategy: least_conn
+retries: 2
+upstream_tls:
+  trusted_ca: /etc/cauterp/ca.pem
+  server_name: backend.internal
+"#,
+        )
+        .expect("a valid upstream group");
+        let group = group_of(&resolved);
+        assert_eq!(group.member_count(), 2);
+        assert!(!group.https(0), "http:// member is plain");
+        assert!(group.https(1), "https:// member uses TLS");
+        assert_eq!(group.authority(0), "10.0.0.1:8080");
+        assert_eq!(group.authority(1), "10.0.0.2:8443");
+        assert_eq!(group.retries(), 2);
+        // Two idle members under `least_conn`: the heavier one wins the tie,
+        // where round robin would have started at member 0.
+        let now = Instant::now();
+        assert_eq!(
+            group.select(&Selection {
+                peer_ip: None,
+                domain: "example.test",
+                now,
+                exclude: &[],
+            }),
+            Some(1),
+        );
+    }
+
+    #[test]
+    fn upstream_tls_applies_to_a_single_https_proxy_pass() {
+        // The restored knobs must work for the one-backend form too — that is
+        // the shape whose TLS settings were removed.
+        let resolved = resolve_yaml(
+            r#"
+proxy_pass: "https://10.0.0.9:8443"
+upstream_tls:
+  verify: false
+  server_name: backend.internal
+  client_cert: /etc/cauterp/client.pem
+  client_key: /etc/cauterp/client.key
+"#,
+        )
+        .expect("valid one-member group with TLS options");
+        assert_eq!(group_of(&resolved).member_count(), 1);
+    }
+
+    #[test]
+    fn resolve_location_rejects_broken_upstream_groups() {
+        let cases = [
+            ("upstreams: []", "an empty member list"),
+            (
+                "upstreams:\n  - proxy_pass: http://h:1\n    weight: 0",
+                "a zero weight",
+            ),
+            ("proxy_pass: http://h:1\nretries: 6", "retries over the cap"),
+            (
+                "upstreams:\n  - proxy_pass: http://h:1/api",
+                "a member URL with a path",
+            ),
+            (
+                "proxy_pass: http://h:1\nupstream_tls:\n  server_name: b.example",
+                "upstream_tls with no https member",
+            ),
+            (
+                "proxy_pass: http://h:1\nupstreams:\n  - proxy_pass: http://h:2",
+                "proxy_pass together with upstreams",
+            ),
+            ("return: 404\nretries: 1", "retries on a return location"),
+            (
+                "return: 404\nstrategy: ip_hash",
+                "a strategy on a return location",
+            ),
+            (
+                "proxy_pass: https://h:443\nupstream_tls:\n  client_cert: /x.pem",
+                "half a client certificate",
+            ),
+            (
+                "proxy_pass: https://h:443\nupstream_tls:\n  verify: false\n  trusted_ca: /x.pem",
+                "a trust anchor with verification off",
+            ),
+        ];
+        for (yaml, what) in cases {
+            assert!(
+                resolve_yaml(yaml).is_err(),
+                "{what} must be rejected: {yaml}"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_location_rejects_an_unknown_balancing_strategy() {
+        let err = location_from_yaml("proxy_pass: http://h:1\nstrategy: magic").unwrap_err();
+        assert!(err.to_string().contains("magic"), "{err}");
     }
     // --- strip_forwarded_headers: spoofing protection -----------------------
 

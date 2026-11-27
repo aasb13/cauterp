@@ -30,6 +30,7 @@ mod fingerprint;
 mod logging;
 mod proxy;
 mod tls;
+mod upstream;
 
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
@@ -2353,8 +2354,8 @@ domains:
         assert_eq!(cfg.domains[0].locations[0].path, "/");
     }
 
-    /// `proxy_pass` scheme selects plain HTTP vs TLS: `https://` resolves to
-    /// an `Action::Proxy` with `https: true`.
+    /// `proxy_pass` scheme selects plain HTTP vs TLS: `https://` resolves to a
+    /// one-member upstream group whose only member is reached over TLS.
     #[test]
     fn config_from_str_https_proxy_pass_resolves_to_tls_action() {
         let yaml = r#"
@@ -2372,9 +2373,10 @@ domains:
         )
         .unwrap();
         match &rc.locations[0].action {
-            proxy::Action::Proxy { https, authority } => {
-                assert!(*https, "https:// -> https=true");
-                assert_eq!(authority, "10.0.0.5:8443");
+            proxy::Action::Proxy { group } => {
+                assert_eq!(group.member_count(), 1);
+                assert!(group.https(0), "https:// -> https member");
+                assert_eq!(group.authority(0), "10.0.0.5:8443");
             }
             proxy::Action::Return { .. } => panic!("expected Proxy"),
         }
