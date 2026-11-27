@@ -247,3 +247,146 @@ grace small; a restart with no long download in flight drains in milliseconds.
   (WARN+). Both in `CAUTERP_LOG_DIR`. Old files gzipped by a background task.
   `LOG_FORMAT=json` switches to structured JSON. Access lines also go to
   stderr/journald under target `cauterp::access` (`logging.rs:33`).
+
+## Working with an agent
+
+The rules below are how an automating agent works in this repository. They are
+not style preferences: each one exists because its absence cost real work once.
+
+### Building is a scarce resource
+
+- **A worktree is for editing and committing only. Nothing is built or tested
+  inside one.**
+- **Do not build or test while a change is being written.** No `cargo check`,
+  `build`, `clippy` or `test` mid-change. The machine is shared with the
+  person's own work and thrashing it during development is not acceptable.
+- **Verification happens once, in the main checkout on `master`, after the work
+  branches are merged.** A worktree never builds: no `check`, no `cargo test`,
+  not "just the crate". A per-branch run measures a tree nobody ships and
+  proves nothing about `master`, so integration comes first and the one run
+  covers all of it. That run uses the main checkout's `target/`, never a second
+  target directory: duplicated artifacts are gigabytes, and several agents
+  doing it fills the person's disk.
+- **There is exactly one build directory, and it is the main checkout's
+  `target/`. A private one is never the answer.** Not for a worktree, not for a
+  cross-target check (the same directory plus `--target <triple>`, whose
+  artifacts land in `target/<triple>/`), and not when the shared directory seems
+  to be serving stale artifacts. Cargo keys a unit by package path, so a
+  `target/` built from another checkout can be served to yours as fresh and the
+  run silently measures a tree that is not yours. The remedy is `touch` on the
+  files you changed plus a sentinel — one case that passes only with your change
+  — checked after the gate as well, because a gate's own `cargo build` can
+  replace the binary under a run that already started. An agent that catches
+  itself wanting its own `CARGO_TARGET_DIR` has found the symptom, not a
+  solution.
+- **Never take a lock of your own.** Cargo locks its build directory natively,
+  so concurrent builds are already safe; an extra `flock` only queues agents
+  behind each other for no benefit.
+- **Never verify while the main checkout holds uncommitted first-party edits** —
+  that is the same freshness hazard from the other side.
+
+The verification set, run once on integrated `master`, in the main checkout:
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+```
+
+There is no CI and no harness beyond `cargo test`, so that set is the whole
+verdict. A change to config parsing, cert loading or the reload path also runs
+`cargo run --release -- --validate`, the pre-deploy gate described above; it
+needs a generated `certs/` directory, and a report that skips it says so and
+why.
+
+If `cargo` itself fails with `error: unknown proxy name: 'ZCode-…'`, the rustup
+proxy is dispatching on a mangled `argv[0]`; prepend the toolchain's bin
+directory and retry:
+
+```sh
+export PATH="$HOME/.rustup/toolchains/nightly-x86_64-unknown-linux-gnu/bin:$PATH"
+```
+
+### Git
+
+- **Never switch branches in the main checkout.** The person works there by
+  hand; a branch switch under them files their commits onto someone else's
+  branch. Branch work happens in worktrees.
+- **One writer at a time in a shared checkout.** Commits are tree-global: a
+  commit made by one agent captures another's half-finished edits.
+- **Commit as you go, and never abandon the work.** One plain declarative
+  sentence per commit. A commit is a checkpoint on a branch, not a gate: it need
+  not compile, because nothing is built until the branches are integrated. Work
+  that stalls or is handed back still gets committed to its branch with a note of
+  where it stands, so the next agent can pick it up; multi-hour work never sits
+  only in the working tree, where no reflog reaches it and a discarded worktree
+  takes it with it.
+- **Clean up after yourself.** No stray unneeded files survive the work: no
+  scratch scripts, generated logs, rustc diagnostic dumps (`*.long-type-*.txt`),
+  copied artifacts, temporary worktrees or throwaway branches. A file you
+  created that the tree does not track and the task does not need is deleted,
+  not left in `git status`; if one has to stay, the report names it and says
+  why.
+- Stage explicit paths. Never `git add -A`, never `git commit -a`. Another
+  thread's dirty paths are not yours to stage, stash or reformat.
+- **Never discard uncommitted work** — no `git reset --hard`, `git checkout --`,
+  `git restore`, `git clean` — without a labelled
+  `git stash push --include-untracked -m "<what this reverts>"` first, and say
+  which stash holds it. Reverting restores the paths the request names, never
+  the whole tree.
+- Commit messages: one plain declarative sentence, no `feat:`/`fix:` prefix.
+- **Do not push.** Integration means merging the work branches into the local
+  `master`; the single verification run then covers that tree. Push only when
+  the person asks for it.
+
+### Invariants that outrank convenience
+
+These are cauterp's own, repeated here because they are the ones an agent breaks
+by accident:
+
+- **Fail-closed TLS.** A ClientHello with no SNI, or an SNI with no cert on
+  disk, aborts the handshake with no certificate presented. Never add a
+  fallback cert to make a handshake succeed; the `default` section is the only
+  opt-in.
+- **Anti-smuggling.** An SNI and an HTTP `Host` that disagree answer `444`,
+  including on the catch-all and the service domain. A new lookup path that
+  answers before that comparison is a security bug.
+- **Hot-reload is all-or-nothing.** A config parse or cert load failure swaps
+  nothing and the old config keeps serving. Never swap part of the state.
+- **One pooled backend client.** `build_backend_client` is process-wide and
+  `Clone`; never replace it with a per-request client.
+- **`panic = "unwind"` stays.** One bad request must not take down the daemon.
+
+### Reporting
+
+State only what the run showed. "It should work" is not a result; a verification
+that asserted nothing is worse than a red one. Report the outcome, the commit
+shas, what the single verification run covered, what it could not cover and why,
+and the one decision that needs the person.
+
+### Working: author, integrator, verify, hand back
+
+Work moves in one loop, and each role is separate.
+
+**Authors work only on code, only in their own worktree.** An author writes and
+commits on its branch; it builds nothing and touches nothing outside the branch.
+
+**One integrator owns `master`.** When the work branches are in, the integrator
+merges all of them into `master` and runs the verification set once on that
+tree. There is no per-branch run and no per-author run: a branch is merged to be
+measured, never measured on its own.
+
+**A failing run goes back to the author that owns the code**, as a diagnosis —
+the file, the line, the error text, what the run expected — never "the build is
+red". That author fixes it on its own branch and commits, the integrator merges
+again, and the run repeats. The loop ends when the run is clean; it is the
+normal way work lands, not a failure of it.
+
+**Intermediate commits are checkpoints, not gates.** They need not compile,
+because nothing is verified until the tree is integrated, and history is not the
+product — do not rewrite it to look tidy.
+
+**Cleanup is part of finishing.** When the run is clean and the work is done, the
+integrator deletes the worktrees and their branches and removes the scratch files
+the work created. Nothing an author made outside its branch survives the loop,
+and `git status` in the main checkout afterwards shows only the intended change.
