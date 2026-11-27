@@ -1435,6 +1435,32 @@ struct Cli {
     )]
     log_dir: PathBuf,
 
+    /// Access-log line format:
+    /// - `text` (default): `key=value` fields after a `request` message.
+    /// - `json`: one structured JSON object per request (for aggregation).
+    /// - `combined`: an Apache/NCSA combined-log line, extended with request
+    ///   and upstream milliseconds and the request id, so tooling such as
+    ///   goaccess reads the file without a custom log format.
+    ///
+    /// The error log follows `json` only; it is always text otherwise.
+    #[arg(
+        long,
+        env = "LOG_FORMAT",
+        value_enum,
+        default_value_t = logging::LogFormat::Text
+    )]
+    log_format: logging::LogFormat,
+
+    /// Delete archived (`.gz`) log files once they are this many days old. The
+    /// current day's file and anything inside the window are kept. `0` keeps
+    /// archives forever (only compression is applied). Default 14.
+    #[arg(
+        long,
+        env = "CAUTERP_LOG_RETAIN_DAYS",
+        default_value_t = logging::DEFAULT_LOG_RETAIN_DAYS
+    )]
+    log_retain_days: u32,
+
     /// Directory containing per-domain certificate subdirectories.
     #[arg(long, env = "CAUTERP_CERTS_DIR", default_value = "/etc/cauterp/certs")]
     certs_dir: PathBuf,
@@ -1808,15 +1834,45 @@ async fn main() -> Result<(), BoxError> {
     // The guards must live for the duration of the program. If the log directory
     // is not writable, exit with a clear message to stderr/journald instead of
     // a panic (which truncates in journald and causes a restart-loop).
-    let _log_guards = logging::init_logging(&cli.log_dir).unwrap_or_else(|e| {
-        eprintln!("fatal: {e:#}");
-        std::process::exit(1);
-    });
+    let _log_guards = logging::init_logging(&cli.log_dir, cli.log_format, cli.log_retain_days)
+        .unwrap_or_else(|e| {
+            eprintln!("fatal: {e:#}");
+            std::process::exit(1);
+        });
+    // Initialise logging (daily-rotating access.log + error.log, gzip archival
+    // and retention). The guards must live for the duration of the program. If
+    // the log directory is not writable, exit with a clear message to
+    // stderr/journald instead of a panic (which truncates in journald and causes
+    // a restart-loop).
+    let _log_guards = logging::init_logging(&cli.log_dir, cli.log_format, cli.log_retain_days)
+        .unwrap_or_else(|e| {
+            eprintln!("fatal: {e:#}");
+            std::process::exit(1);
+        });
 
+    // Parse the bind addresses before the startup line so it can name them. Only
+    // parsing happens here; the ports are checked for availability after the
+    // config and certs load, so a bad listener is still reported as late as
+    // possible before anything binds.
+    let https_addr: SocketAddr = cli
+        .https_addr
+        .parse()
+        .context(format!("invalid --https-addr: {}", cli.https_addr))?;
+    let http_addr: SocketAddr = cli
+        .http_addr
+        .parse()
+        .context(format!("invalid --http-addr: {}", cli.http_addr))?;
+
+    // The one startup line: everything an operator needs to tell *which* build
+    // with *which* files and listeners is running, and where it logs.
     tracing::info!(
+        version = env!("CARGO_PKG_VERSION"),
         config_path = %cli.config.display(),
-        log_dir = %cli.log_dir.display(),
         certs_dir = %cli.certs_dir.display(),
+        log_dir = %cli.log_dir.display(),
+        log_format = %cli.log_format,
+        https_addr = %https_addr,
+        http_addr = %http_addr,
         "cauterp starting",
     );
 
@@ -1897,23 +1953,14 @@ async fn main() -> Result<(), BoxError> {
 
     let tls_config = tls::build_server_config(cert_store);
 
-    // Parse bind addresses and pre-check port availability. Doing this before
-    // entering the graceful-shutdown runtime lets us exit with a clear error
-    // message instead of panicking inside a spawned task.
-    let https_addr: SocketAddr = cli
-        .https_addr
-        .parse()
-        .context(format!("invalid --https-addr: {}", cli.https_addr))?;
-    let http_addr: SocketAddr = cli
-        .http_addr
-        .parse()
-        .context(format!("invalid --http-addr: {}", cli.http_addr))?;
-
+    // Pre-check port availability. Doing this before entering the
+    // graceful-shutdown runtime lets us exit with a clear error message instead
+    // of panicking inside a spawned task.
     check_port_available(https_addr, "HTTPS").context("cannot bind HTTPS port")?;
     check_port_available(http_addr, "HTTP").context("cannot bind HTTP port")?;
 
-    // Keep copies for the startup log line; the originals move into the spawn
-    // closures below.
+    // Keep copies for the "cauterp listening" line; the originals move into the
+    // spawn closures below.
     let https_addr_log = https_addr;
     let http_addr_log = http_addr;
     // Copy before the HTTPS spawn closure moves it (it's Copy, but the closure
