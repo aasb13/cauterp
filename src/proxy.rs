@@ -77,8 +77,10 @@ use rama::{Layer, Service};
 
 use serde::Deserialize;
 
-use crate::upstream::{Selection, Strategy, UpstreamGroup, UpstreamMember, UpstreamTls};
 use crate::access::{self, AccessControl};
+use crate::metrics::{self, RejectReason, UpstreamError};
+use crate::upstream::{Selection, Strategy, UpstreamGroup, UpstreamMember, UpstreamTls};
+use crate::ServiceConfig;
 
 /// Resolve the client IP for a proxied request: prefer the PROXY-protocol
 /// address (a `Forwarded` extension inserted by rama's HaProxy layer, when
@@ -446,6 +448,13 @@ pub struct RouteConfig {
     /// Opt-in (per domain): set `X-Forwarded-Port` to 443 (the public TLS port).
     /// Default false (header is stripped and not re-added).
     pub forward_port: bool,
+    /// Metrics label slot for this domain, resolved once at config load
+    /// ([`metrics::domain_index`]). Stored rather than looked up per request so
+    /// the hot path never hashes a hostname; the table behind it is append-only
+    /// and its slots are never recycled, so the index stays valid across a
+    /// config hot-reload. The `default` catch-all and a config that never
+    /// interned this route carry [`metrics::UNMATCHED_INDEX`].
+    pub metrics_index: u16,
 }
 
 impl RouteConfig {
@@ -1345,6 +1354,15 @@ impl ProxyService {
             Err(rejection) => return (rejection, None),
         };
 
+        // Metrics bookkeeping for this request: one instant shared by every
+        // exit below (so `cauterp_request_duration_seconds` measures the same
+        // span however the request ends), an in-flight guard that decrements on
+        // drop — including a future dropped mid-await at shutdown — and the
+        // method, captured before the request is rewritten.
+        let started = Instant::now();
+        let _active = metrics::enter_request();
+        let method = req.method().clone();
+
         // SNI as negotiated by the TLS handshake. The acceptor stored the parsed
         // ClientHello into `SecureTransport` (see `with_store_client_hello` in
         // main.rs), which rama propagates onto the request's extensions.
@@ -1396,7 +1414,7 @@ impl ProxyService {
                 // absolute-form, RFC 9113 for h2 :authority vs Host). Reject
                 // rather than guess — a divergence here is a smuggling signal.
                 tracing::warn!(uri_host = %u, header_host = %h, "authority/host mismatch -> 444");
-                return (close_444(), None);
+                return self.reject(RejectReason::SniHostMismatch, &method, started);
             }
             (Some(u), None) => Some(u),
             (None, Some(h)) => Some(h),
@@ -1422,55 +1440,78 @@ impl ProxyService {
         let backends = self.backends.load();
         let default = self.default_route.load();
         let service = self.service.load();
-        // Extract the (owned) reserved-domain name and reserve_default flag.
+        // The reserved-domain config, borrowed from the current snapshot (the
+        // guard outlives every use below), and the `reserve_default` flag.
         // `ArcSwap<Option<_>>` stores `Arc<Option<_>>`, so `load()` yields a
         // `Guard<Arc<Option<_>>>`: `&**service` derefs the guard, then the `Arc`,
-        // to the guarded `Option<ServiceConfig>` by reference so nothing is moved;
-        // cloning the name keeps the borrow of `service` short.
-        let (service_domain, reserve_default) = match &**service {
-            Some(svc) => (svc.name.clone(), svc.reserve_default),
+        // to the guarded `Option<ServiceConfig>` by reference so nothing is moved.
+        let (service_config, reserve_default) = match &**service {
+            Some(svc) => (Some(svc), svc.reserve_default),
             None => (None, false),
         };
 
         let domain = match (sni.as_deref(), host.as_deref()) {
             (Some(s), Some(h)) if s == h => {
                 // Reserved service domain: answered by the proxy itself.
-                if service_domain.as_deref() == Some(s) {
-                    return self.serve_reserved(&req, s);
+                if let Some(svc) = service_config
+                    && svc.name.as_deref() == Some(s)
+                {
+                    let (resp, access) = self.serve_reserved(&req, s, svc);
+                    // Attribute the request to the configured service name. The
+                    // lookup is a memoized hit (the name was interned at config
+                    // load) and only this low-volume path pays for it.
+                    return (
+                        self.finish(resp, metrics::domain_index(s), &method, started, None),
+                        access,
+                    );
                 }
                 if backends.contains_key(s) {
                     s.to_string()
-                } else if reserve_default {
-                    return self.serve_reserved(&req, s);
+                } else if reserve_default && let Some(svc) = service_config {
+                    let (resp, access) = self.serve_reserved(&req, s, svc);
+                    return (
+                        self.finish(resp, metrics::UNMATCHED_INDEX, &method, started, None),
+                        access,
+                    );
                 } else if default.is_some() {
                     s.to_string()
                 } else {
                     tracing::warn!(sni = ?sni, host = ?host, "domain not configured -> 444");
-                    return (close_444(), None);
+                    return self.reject(RejectReason::UnknownDomain, &method, started);
                 }
             }
             (Some(_), Some(_)) => {
                 tracing::warn!(sni = ?sni, host = ?host, "host/sni mismatch -> 444");
-                return (close_444(), None);
+                return self.reject(RejectReason::SniHostMismatch, &method, started);
             }
             (Some(s), None) | (None, Some(s)) => {
-                if service_domain.as_deref() == Some(s) {
-                    return self.serve_reserved(&req, s);
+                if let Some(svc) = service_config
+                    && svc.name.as_deref() == Some(s)
+                {
+                    let (resp, access) = self.serve_reserved(&req, s, svc);
+                    return (
+                        self.finish(resp, metrics::domain_index(s), &method, started, None),
+                        access,
+                    );
                 }
                 if backends.contains_key(s) {
                     s.to_string()
-                } else if reserve_default {
-                    return self.serve_reserved(&req, s);
+                } else if reserve_default && let Some(svc) = service_config {
+                    let (resp, access) = self.serve_reserved(&req, s, svc);
+                    return (
+                        self.finish(resp, metrics::UNMATCHED_INDEX, &method, started, None),
+                        access,
+                    );
                 } else if default.is_some() {
                     s.to_string()
                 } else {
                     tracing::warn!(sni = ?sni, host = ?host, "domain not configured -> 444");
-                    return (close_444(), None);
+                    return self.reject(RejectReason::UnknownDomain, &method, started);
                 }
             }
             (None, None) => {
                 tracing::warn!("no SNI and no request authority -> 444");
-                return (close_444(), None);
+                return self.reject(RejectReason::NoSni, &method, started);
             }
         };
 
@@ -1523,17 +1564,20 @@ impl ProxyService {
         // `owner` names the config block the matched location belongs to (the
         // configured domain, or the catch-all) — a `limit_req`'s buckets are
         // namespaced by it, so two domains with the same path prefix never share
-        // a bucket, while the catch-all's locations do share theirs.
-        let (route_cfg, owner) = match backends.get(&domain) {
-            Some(rc) => (rc, domain.as_str()),
+        // a bucket, while the catch-all's locations do share theirs. The
+        // resolved config also carries the domain's metrics label slot: its own
+        // for a configured domain, `(unmatched)` for a host served by the
+        // `default` catch-all (which has no name of its own to report).
+        let (route_cfg, owner, metrics_domain) = match backends.get(&domain) {
+            Some(rc) => (rc, domain.as_str(), rc.metrics_index),
             None => match default.as_ref() {
                 // A `default` existed for the unmatched domain (guaranteed by
                 // the resolution match above); use it to preserve path-routing.
-                Some(rc) => (rc, "<default>"),
+                Some(rc) => (rc, "<default>", metrics::UNMATCHED_INDEX),
                 // Defensive only: never panic.
                 None => {
                     tracing::warn!(%domain, "domain missing from backend map and no default route -> 444");
-                    return (close_444(), None);
+                    return self.reject(RejectReason::UnknownDomain, &method, started);
                 }
             },
         };
@@ -1591,13 +1635,25 @@ impl ProxyService {
                     // log entry). Logged at INFO like the reserved service path.
                     tracing::info!(%domain, status, "location return");
                     let resp = return_response(*status, location.as_deref());
-                    return (finish_response(resp, access.as_deref()), None);
+                    let resp = return_response(*status, location.as_deref());
+                    let resp = self.finish(
+                        finish_response(resp, access.as_deref()),
+                        metrics_domain,
+                        &method,
+                        started,
+                        None,
+                    );
+                    return (resp, None);
                 }
             },
             None => {
                 // No location matched within this domain — nginx answers 404.
                 tracing::info!(%domain, %path, "no location matched -> 404");
-                return (return_response(404, None), None);
+                let resp = return_response(404, None);
+                return (
+                    self.finish(resp, metrics_domain, &method, started, None),
+                    None,
+                );
             }
         };
         // Own the request path (the borrow of `req` ends here) and keep the
@@ -1660,10 +1716,14 @@ impl ProxyService {
             Ok(uri) => *req.uri_mut() = uri,
             Err(e) => {
                 tracing::error!(error = ?e, upstream = %upstream, "bad upstream uri");
-                return (
+                let resp = self.finish(
                     finish_response(bad_gateway(), access.as_deref()),
-                    Some(AccessInfo { domain, backend }),
+                    metrics_domain,
+                    &method,
+                    started,
+                    None,
                 );
+                return (resp, Some(AccessInfo { domain, backend }));
             }
         }
 
@@ -1685,10 +1745,14 @@ impl ProxyService {
         // version — so the request we forward is always a valid HTTP/1.1 request.
         if let Err(e) = adapt_request_version(&mut req, Version::HTTP_11) {
             tracing::error!(error = ?e, %domain, "failed to adapt request to HTTP/1.1");
-            return (
+            let resp = self.finish(
                 finish_response(bad_gateway(), access.as_deref()),
-                Some(AccessInfo { domain, backend }),
+                metrics_domain,
+                &method,
+                started,
+                None,
             );
+            return (resp, Some(AccessInfo { domain, backend }));
         }
         // Preserve the original Host so the backend sees the public domain.
         if let Ok(hv) = HeaderValue::from_str(&domain) {
@@ -1822,6 +1886,11 @@ impl ProxyService {
                         %backend,
                         "pooled backend connection was closed; retrying on a fresh connection",
                     );
+                    // A replay is a stale pooled connection, not a client-visible
+                    // failure: it is counted separately so a spike in it points at
+                    // the backend's keepalive deadline rather than at a broken
+                    // backend.
+                    metrics::record_upstream_error(metrics_domain, UpstreamError::StaleRetry);
                     result = attempt(&group, group_client, first, retry, deadline).await;
                     record_outcome(&group, first, &result);
                 }
@@ -1910,14 +1979,25 @@ impl ProxyService {
                 if !is_upgrade {
                     strip_hop_by_hop_response_headers(resp.headers_mut());
                 }
-                (
-                    resp.map(|b| self.idle_timeout_body(b)),
-                    Some(AccessInfo { domain, backend }),
-                )
+                // A 5xx the backend chose to produce is an upstream error in
+                // the same sense as a connect failure: this origin was asked
+                // for something it could not deliver, and the client got a
+                // local error page only when we synthesised one.
+                let upstream = (resp.status().as_u16() >= 500).then_some(UpstreamError::Status5xx);
+                let resp = resp.map(|b| self.idle_timeout_body(b));
+                let resp = self.finish(resp, metrics_domain, &method, started, upstream);
+                (resp, Some(AccessInfo { domain, backend }))
             }
             Ok(Err(e)) => {
                 tracing::error!(error = ?e, %domain, %backend, "backend request failed");
-                (bad_gateway(), Some(AccessInfo { domain, backend }))
+                let resp = self.finish(
+                    bad_gateway(),
+                    metrics_domain,
+                    &method,
+                    started,
+                    Some(UpstreamError::Connect),
+                );
+                (resp, Some(AccessInfo { domain, backend }))
             }
             Err(_elapsed) => {
                 tracing::error!(
@@ -1926,7 +2006,14 @@ impl ProxyService {
                     timeout_secs = self.backend_timeout.as_secs(),
                     "backend request timed out",
                 );
-                (gateway_timeout(), Some(AccessInfo { domain, backend }))
+                let resp = self.finish(
+                    gateway_timeout(),
+                    metrics_domain,
+                    &method,
+                    started,
+                    Some(UpstreamError::Timeout),
+                );
+                (resp, Some(AccessInfo { domain, backend }))
             }
         };
 
@@ -1940,36 +2027,160 @@ impl ProxyService {
     }
 }
 
-/// nginx-style `return 444`: respond with status 444, `Connection: close`,
-/// and an empty body. No error page, nothing identifying.
-///
-/// Note: this is an HTTP-layer approximation. nginx's 444 closes the TCP
-/// connection without writing anything at all (not even a status line). We send a
-/// 444 status line + an empty body and then close. See README for the caveat
-/// and how it could be made stricter.
 impl ProxyService {
+    /// Record a request that has just produced its response, and wrap the body
+    /// so `cauterp_response_bytes_total` counts what actually crosses the wire.
+    ///
+    /// The byte count cannot be taken here: a proxied response is streamed, so
+    /// its length is unknown until the body ends. [`CountingBody`] is the same
+    /// wrapper the access log uses — it tallies DATA-frame bytes and forwards
+    /// `size_hint`/`is_end_stream` unchanged, so response framing (an empty
+    /// `Content-Length: 0` versus chunked) is exactly what the backend sent.
+    fn finish(
+        &self,
+        resp: Response,
+        domain: u16,
+        method: &Method,
+        started: Instant,
+        upstream: Option<UpstreamError>,
+    ) -> Response {
+        metrics::record_request(
+            domain,
+            method.as_str(),
+            resp.status().as_u16(),
+            started.elapsed(),
+        );
+        if let Some(kind) = upstream {
+            metrics::record_upstream_error(domain, kind);
+        }
+        resp.map(|body| {
+            Body::new(CountingBody::new(body, move |bytes| {
+                metrics::add_response_bytes(domain, bytes)
+            }))
+        })
+    }
+
+    /// Answer a request the proxy refuses before routing — the `444` path.
+    ///
+    /// Everything refused this way is attributed to `(unmatched)`: a rejected
+    /// request never reaches a backend, so charging it to a hostname the client
+    /// merely *claimed* would let a scan of random `Host` values distort a
+    /// configured domain's numbers.
+    fn reject(
+        &self,
+        reason: RejectReason,
+        method: &Method,
+        started: Instant,
+    ) -> (Response, Option<AccessInfo>) {
+        metrics::record_rejected(reason);
+        (
+            self.finish(close_444(), metrics::UNMATCHED_INDEX, method, started, None),
+            None,
+        )
+    }
+
     /// Serve a reserved (`service`) request: answered by the proxy *itself*
-    /// with built-in content (currently a hello-world placeholder) instead of
-    /// forwarding to a backend.
+    /// instead of forwarding to a backend.
+    ///
+    /// The reserved domain carries the built-in observability surface:
+    /// `/metrics` (Prometheus exposition), `/health` (liveness) and `/status`
+    /// (JSON summary). The first two are configurable under `service:` in
+    /// config.yaml (`metrics_path`, `health_path`) so a scrape path that clashes
+    /// with an ingress rewrite can be moved; `/metrics` and `/status` are
+    /// disabled together by `metrics: false`, while `/health` stays because a
+    /// liveness probe is not an information leak. Everything else keeps the
+    /// hello page at `/` and answers 404 elsewhere: the reserved domain is not a
+    /// directory of the proxy's state for an anonymous caller.
     ///
     /// Returns `None` for the access metadata (reserved requests aren't proxied,
-    /// so they carry no backend); they are logged at INFO here instead. This is
-    /// the mount point for future value-added routes (dashboard, `/health`) on
-    /// the reserved domain.
-    fn serve_reserved(&self, req: &Request, host: &str) -> (Response, Option<AccessInfo>) {
+    /// so they carry no backend); the caller records them like any other
+    /// request.
+    fn serve_reserved(
+        &self,
+        req: &Request,
+        host: &str,
+        svc: &ServiceConfig,
+    ) -> (Response, Option<AccessInfo>) {
         let path = req.uri().path_or_root();
-        tracing::info!(%host, %path, "serving reserved service response (hello world)");
-        (reserved_response(), None)
+        let endpoint = reserved_endpoint(path, svc);
+        tracing::info!(%host, %path, endpoint = ?endpoint, "serving reserved service response");
+        let resp = match endpoint {
+            // The observability surface is read-only. A non-GET on an existing
+            // path answers 405 — not 404, which would deny that the path exists.
+            Some(_) if req.method() != Method::GET => method_not_allowed_response(),
+            Some(Endpoint::Health) => text_response("text/plain; charset=utf-8", "ok\n"),
+            Some(Endpoint::Metrics) => text_response(
+                "text/plain; version=0.0.4",
+                metrics::render(&metrics::snapshot()),
+            ),
+            Some(Endpoint::Status) => text_response(
+                "application/json",
+                metrics::render_status_json(&metrics::snapshot()),
+            ),
+            None if path == "/" => reserved_response(),
+            None => return_response(404, None),
+        };
+        (resp, None)
     }
 }
 
-/// Reserved (`service`) response: a minimal hello-world page. A placeholder
-/// for future value-added routes (a dashboard, `/health`) mounted on the
-/// reserved domain — served by the proxy itself, never forwarded to a backend.
+/// A built-in endpoint on the reserved domain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Endpoint {
+    /// `200` + `ok` — the liveness probe.
+    Health,
+    /// Prometheus text exposition of every counter.
+    Metrics,
+    /// Compact JSON summary for a human.
+    Status,
+}
+
+/// Which built-in endpoint `path` names on the reserved domain, if any.
+///
+/// Order matters only for a config that makes two paths collide, which config
+/// load rejects (a `health_path`/`metrics_path` of `/status`, or equal to each
+/// other), so the first match here is the only match.
+fn reserved_endpoint(path: &str, svc: &ServiceConfig) -> Option<Endpoint> {
+    if path == svc.health_path {
+        Some(Endpoint::Health)
+    } else if svc.metrics && path == svc.metrics_path {
+        Some(Endpoint::Metrics)
+    } else if svc.metrics && path == metrics::STATUS_PATH {
+        Some(Endpoint::Status)
+    } else {
+        None
+    }
+}
+
+/// A `200` response carrying a text body of a fixed content type, never cached
+/// (a scrape or a liveness probe must see the state of this instant).
+fn text_response(content_type: &'static str, body: impl Into<Body>) -> Response {
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(HeaderName::from_static("content-type"), content_type)
+        .header(HeaderName::from_static("cache-control"), "no-store")
+        .body(body.into())
+        .unwrap_or_else(|_| Response::new(Body::empty()))
+}
+
+/// `405` for a non-GET request to a built-in endpoint that exists.
+fn method_not_allowed_response() -> Response {
+    Response::builder()
+        .status(StatusCode::METHOD_NOT_ALLOWED)
+        .header(header::ALLOW, "GET")
+        .header(HeaderName::from_static("cache-control"), "no-store")
+        .body(Body::empty())
+        .unwrap_or_else(|_| Response::new(Body::empty()))
+}
+
+/// Reserved (`service`) response at `/`: a minimal hello-world page, served by
+/// the proxy itself and never forwarded to a backend. It names the endpoints
+/// that do exist ([`Endpoint`]) rather than being an index of anything private.
 fn reserved_response() -> Response {
     let body = "<!doctype html><html><head><meta charset=\"utf-8\"><title>cauterp</title></head>\n\
-        <body><h1>Hello world</h1><p>This is the cauterp service domain. Dashboard and health \
-        routes will be served here.</p></body></html>";
+        <body><h1>Hello world</h1><p>This is the cauterp service domain. \
+        <a href=\"/metrics\">/metrics</a>, <a href=\"/health\">/health</a> and \
+        <a href=\"/status\">/status</a> are served here.</p></body></html>";
     Response::builder()
         .status(StatusCode::OK)
         .header(
@@ -1982,6 +2193,12 @@ fn reserved_response() -> Response {
 }
 
 /// nginx-style `return 444`: respond with status 444, `Connection: close`,
+/// and an empty body. No error page, nothing identifying.
+///
+/// Note: this is an HTTP-layer approximation. nginx's 444 closes the TCP
+/// connection without writing anything at all (not even a status line). We send a
+/// 444 status line + an empty body and then close. See README for the caveat
+/// and how it could be made stricter.
 fn close_444() -> Response {
     Response::builder()
         .status(StatusCode::from_u16(444).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR))
@@ -2376,6 +2593,7 @@ mod tests {
             locations: pairs.iter().map(|(p, u)| loc_proxy(p, u)).collect(),
             forward_host: false,
             forward_port: false,
+            metrics_index: metrics::UNMATCHED_INDEX,
         }
     }
 
@@ -2518,6 +2736,245 @@ mod tests {
         assert!(
             resp.body().size_hint().lower() > 0,
             "body should be non-empty"
+        );
+    }
+
+    // --- reserved domain: the observability surface -------------------------
+
+    /// A `ServiceConfig` reserving `name`, with the default observability paths.
+    fn service_config(name: &str) -> crate::ServiceConfig {
+        crate::ServiceConfig {
+            name: Some(name.to_string()),
+            ..Default::default()
+        }
+    }
+
+    /// A proxy that routes `app.local` to `backend` and answers `service` on the
+    /// reserved domain. The backend is never contacted by the reserved-domain
+    /// tests, so its address can be unroutable there.
+    fn test_proxy(backend: &str, service: crate::ServiceConfig) -> ProxyService {
+        let mut routes = HashMap::new();
+        routes.insert(
+            "app.local".to_string(),
+            RouteConfig {
+                metrics_index: metrics::domain_index("app.local"),
+                ..rc_proxy(&[("/", backend)])
+            },
+        );
+        ProxyService::new(
+            Arc::new(BackendMap::new(Arc::new(routes))),
+            Arc::new(ArcSwap::from_pointee(None)),
+            Arc::new(ArcSwap::from_pointee(Some(service))),
+            build_backend_client(Executor::default()).expect("backend client"),
+            Duration::from_secs(5),
+            Duration::from_secs(60),
+        )
+    }
+
+    /// An origin-form `GET` for `path` claiming `host` (no authority in the
+    /// target, so the `Host` header is the only source — the h1 shape).
+    fn request_to(host: &str, path: &str) -> Request {
+        Request::builder()
+            .method(Method::GET)
+            .uri(path)
+            .header("host", host)
+            .body(Body::empty())
+            .expect("request")
+    }
+
+    async fn body_text(resp: Response) -> String {
+        use rama::http::body::util::BodyExt;
+        let bytes = resp.into_body().collect().await.expect("body").to_bytes();
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    #[tokio::test]
+    async fn reserved_domain_serves_health() {
+        let svc = test_proxy("http://127.0.0.1:1", service_config("service.local"));
+
+        let (resp, access) = svc
+            .serve_inner(request_to("service.local", "/health"))
+            .await;
+        assert!(access.is_none(), "reserved requests carry no backend");
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok()),
+            Some("text/plain; charset=utf-8")
+        );
+        assert_eq!(body_text(resp).await, "ok\n");
+    }
+
+    #[tokio::test]
+    async fn reserved_domain_serves_metrics_and_status() {
+        let svc = test_proxy("http://127.0.0.1:1", service_config("service.local"));
+
+        let (resp, access) = svc
+            .serve_inner(request_to("service.local", "/metrics"))
+            .await;
+        assert!(access.is_none());
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok()),
+            Some("text/plain; version=0.0.4")
+        );
+        let exposition = body_text(resp).await;
+        assert!(
+            exposition.contains(&format!(
+                "cauterp_build_info{{version=\"{}\"}} 1",
+                env!("CARGO_PKG_VERSION")
+            )),
+            "build info missing from:\n{exposition}"
+        );
+        assert!(exposition.contains("cauterp_uptime_seconds "));
+        assert!(exposition.contains("cauterp_active_requests "));
+        assert!(exposition.contains("cauterp_rejected_total{reason=\"no_sni\"} "));
+        assert!(exposition.contains("cauterp_config_reloads_total{result=\"ok\"} "));
+
+        let (resp, _) = svc
+            .serve_inner(request_to("service.local", "/status"))
+            .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok()),
+            Some("application/json")
+        );
+        let json = body_text(resp).await;
+        assert!(json.starts_with('{') && json.ends_with('}'), "{json}");
+        for field in [
+            "\"version\":",
+            "\"uptime_seconds\":",
+            "\"started_at\":",
+            "\"requests_total\":",
+            "\"errors_total\":",
+            "\"domains\":",
+        ] {
+            assert!(json.contains(field), "{field} missing from {json}");
+        }
+    }
+
+    #[tokio::test]
+    async fn reserved_domain_keeps_hello_at_root_and_404_elsewhere() {
+        let svc = test_proxy("http://127.0.0.1:1", service_config("service.local"));
+
+        let (resp, _) = svc.serve_inner(request_to("service.local", "/")).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(body_text(resp).await.contains("Hello world"));
+
+        let (resp, _) = svc.serve_inner(request_to("service.local", "/nope")).await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn reserved_endpoints_answer_405_to_non_get() {
+        let svc = test_proxy("http://127.0.0.1:1", service_config("service.local"));
+
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/metrics")
+            .header("host", "service.local")
+            .body(Body::empty())
+            .expect("request");
+        let (resp, _) = svc.serve_inner(req).await;
+        assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(
+            resp.headers()
+                .get(header::ALLOW)
+                .and_then(|v| v.to_str().ok()),
+            Some("GET")
+        );
+    }
+
+    #[tokio::test]
+    async fn metrics_off_hides_metrics_and_status_but_keeps_health() {
+        let mut config = service_config("service.local");
+        config.metrics = false;
+        let svc = test_proxy("http://127.0.0.1:1", config);
+
+        for path in ["/metrics", "/status"] {
+            let (resp, _) = svc.serve_inner(request_to("service.local", path)).await;
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{path}");
+        }
+        let (resp, _) = svc
+            .serve_inner(request_to("service.local", "/health"))
+            .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn reserved_endpoint_honours_configured_paths() {
+        let mut config = service_config("service.local");
+        config.metrics_path = "/-/metrics".to_string();
+        config.health_path = "/-/live".to_string();
+
+        assert_eq!(
+            reserved_endpoint("/-/live", &config),
+            Some(Endpoint::Health)
+        );
+        assert_eq!(
+            reserved_endpoint("/-/metrics", &config),
+            Some(Endpoint::Metrics)
+        );
+        assert_eq!(
+            reserved_endpoint(metrics::STATUS_PATH, &config),
+            Some(Endpoint::Status)
+        );
+        assert_eq!(reserved_endpoint("/metrics", &config), None);
+        assert_eq!(reserved_endpoint("/health", &config), None);
+        assert_eq!(reserved_endpoint("/", &config), None);
+    }
+
+    /// `/metrics` is special on the reserved domain only: a proxied domain still
+    /// forwards it to its backend. The proxy must never shadow an application's
+    /// own metrics endpoint with its own.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn proxied_domain_still_forwards_metrics_to_its_backend() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend_addr = backend.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (mut conn, _) = backend.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let mut head = Vec::new();
+                    let mut byte = [0u8; 1];
+                    while !head.ends_with(b"\r\n\r\n") {
+                        if conn.read_exact(&mut byte).await.is_err() {
+                            return;
+                        }
+                        head.push(byte[0]);
+                    }
+                    conn.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\nbackend")
+                        .await
+                        .unwrap();
+                    conn.flush().await.unwrap();
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                });
+            }
+        });
+
+        let svc = test_proxy(
+            &format!("http://{backend_addr}"),
+            service_config("service.local"),
+        );
+
+        let (resp, access) = svc.serve_inner(request_to("app.local", "/metrics")).await;
+        assert!(
+            access.is_some(),
+            "the request is proxied, not answered locally"
+        );
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = body_text(resp).await;
+        assert_eq!(body, "backend");
+        assert!(
+            !body.contains("cauterp_"),
+            "the proxy's own exposition must not replace the backend's /metrics"
         );
     }
 

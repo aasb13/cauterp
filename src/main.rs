@@ -28,6 +28,7 @@
 mod control;
 mod fingerprint;
 mod logging;
+mod metrics;
 mod proxy;
 mod ratelimit;
 mod tls;
@@ -174,10 +175,10 @@ pub struct DefaultConfig {
 /// The optional `service` section of `config.yaml`: a reserved domain the
 /// proxy answers *itself*, instead of forwarding to a backend.
 ///
-/// The reserved domain is where value-added proxy routes live — a dashboard,
-/// `/health`, etc. Those are not implemented yet; today every request to the
-/// reserved domain (or, with `reserve_default`, to the no-domain default route)
-/// is answered with a small hello-world page as a placeholder.
+/// The reserved domain is where the built-in observability surface lives:
+/// `/metrics` (Prometheus exposition), `/health` (liveness) and `/status` (JSON
+/// summary) — see [`crate::proxy::ProxyService`] and `docs/observability.md`.
+/// Any other path there keeps the hello page at `/` and answers 404.
 ///
 /// `name` must be a real hostname clients connect to, so it needs a TLS
 /// certificate like any server. The cert is loaded from
@@ -217,6 +218,51 @@ pub struct ServiceConfig {
     /// when `name` is set.
     #[serde(default)]
     pub key_path: Option<String>,
+    /// Serve the built-in observability endpoints (`/metrics` and `/status`) on
+    /// the reserved domain. Default true: a proxy nobody can scrape is a proxy
+    /// nobody can operate, and the endpoints expose counters only — no paths,
+    /// no client addresses, no hostnames beyond the configured ones.
+    #[serde(default = "default_true")]
+    pub metrics: bool,
+    /// Path of the Prometheus exposition on the reserved domain. Configurable
+    /// because a scrape is often routed by path through an ingress that
+    /// rewrites it; must start with `/` and must not be `/` or `/status`.
+    #[serde(default = "default_metrics_path")]
+    pub metrics_path: String,
+    /// Path of the liveness probe on the reserved domain. Served even when
+    /// [`ServiceConfig::metrics`] is false — a probe is not a metrics endpoint.
+    #[serde(default = "default_health_path")]
+    pub health_path: String,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_metrics_path() -> String {
+    "/metrics".to_string()
+}
+
+fn default_health_path() -> String {
+    "/health".to_string()
+}
+
+impl Default for ServiceConfig {
+    /// Matches the serde defaults exactly. Derived `Default` cannot: it would
+    /// make every field's zero value — `metrics: false` — the default, silently
+    /// turning the observability surface off for any code that builds a
+    /// `ServiceConfig` without a config file.
+    fn default() -> Self {
+        Self {
+            name: None,
+            reserve_default: false,
+            cert_path: None,
+            key_path: None,
+            metrics: true,
+            metrics_path: default_metrics_path(),
+            health_path: default_health_path(),
+        }
+    }
 }
 
 /// The full `config.yaml`.
@@ -315,6 +361,9 @@ fn build_route_config(
         locations: resolved,
         forward_host,
         forward_port,
+        // Overridden with the domain's own slot in `build_backend_map`; the
+        // `default` catch-all keeps `(unmatched)` because it has no name.
+        metrics_index: metrics::UNMATCHED_INDEX,
     })
 }
 
@@ -325,7 +374,10 @@ fn build_backend_map(config: &Config) -> Result<HashMap<String, proxy::RouteConf
     let mut map = HashMap::with_capacity(config.domains.len());
     for (i, d) in config.domains.iter().enumerate() {
         let owner = domain_label(i, d);
-        let rc = build_route_config(&d.locations, d.forward_host, d.forward_port, &owner)?;
+        let mut rc = build_route_config(&d.locations, d.forward_host, d.forward_port, &owner)?;
+        // Resolve the domain's metrics label slot once, here, so the request
+        // path reads a `u16` instead of hashing a hostname into the registry.
+        rc.metrics_index = metrics::domain_index(&d.name);
         map.insert(d.name.clone(), rc);
     }
     Ok(map)
@@ -511,6 +563,30 @@ impl Config {
                     problems
                         .push("service: cert_path/key_path require a `name` to serve".to_string());
                 }
+            }
+
+            // The observability paths must be answerable and unambiguous: a
+            // path that does not start with `/` can never match a request URI,
+            // `/` is the hello page, and `/status` is the fixed JSON path — a
+            // config may move `metrics_path` and `health_path`, not collide.
+            for (field, path) in [
+                ("metrics_path", service.metrics_path.as_str()),
+                ("health_path", service.health_path.as_str()),
+            ] {
+                if !path.starts_with('/') || path == "/" {
+                    problems.push(format!(
+                        "service {field} must be a path starting with `/` (not \"/\"): {path:?}"
+                    ));
+                }
+                if path == metrics::STATUS_PATH {
+                    problems.push(format!(
+                        "service {field} must not be {status:?}: that path is the fixed JSON status page",
+                        status = metrics::STATUS_PATH
+                    ));
+                }
+            }
+            if service.metrics_path == service.health_path {
+                problems.push("service metrics_path and health_path must differ".to_string());
             }
         }
 
@@ -1410,16 +1486,20 @@ const DEFAULT_CONFIG: &str = "\
 #       - proxy_pass: \"http://127.0.0.1:9999\"
 #
 # Reserved service domain (OPTIONAL): a `service` section reserves a domain the
-# proxy answers ITSELF (built-in content) instead of forwarding to a backend.
-# This is where a dashboard / /health routes will live; today it serves a
-# hello-world page. `name` needs a certificate under <certs_dir>/<name>/ (or
-# explicit cert_path/key_path) and must NOT also be listed under `domains`.
+# proxy answers ITSELF instead of forwarding to a backend. It serves the
+# built-in observability endpoints — GET /metrics (Prometheus text), GET
+# /health (200 ok), GET /status (JSON summary) — and the hello page at `/`
+# (anything else is 404). `name` needs a certificate under <certs_dir>/<name>/
+# (or explicit cert_path/key_path) and must NOT also be listed under `domains`.
 # `reserve_default: true` also reserves the no-domain default route (unmatched
 # hosts get the service page instead of the next-hop or 444).
 #
 #   service:
 #     name: service.local
 #     reserve_default: false
+#     metrics: true                 # /metrics + /status (default true)
+#     metrics_path: /metrics        # where the scrape lives
+#     health_path: /health          # liveness probe, always served
 #     # cert_path: /path/to/service/fullchain.pem
 #     # key_path: /path/to/service/privkey.pem
 
@@ -1799,6 +1879,7 @@ async fn main() -> Result<(), BoxError> {
                         error = %e,
                         "config reload failed; continuing with previous config and certificates",
                     );
+                    metrics::record_config_reload(false);
                     continue;
                 }
             };
@@ -1816,6 +1897,7 @@ async fn main() -> Result<(), BoxError> {
                         error = %e,
                         "routing config reload failed; continuing with previous config and certificates",
                     );
+                    metrics::record_config_reload(false);
                     continue;
                 }
             };
@@ -1829,6 +1911,7 @@ async fn main() -> Result<(), BoxError> {
                         error = %e,
                         "default routing config reload failed; continuing with previous config and certificates",
                     );
+                    metrics::record_config_reload(false);
                     continue;
                 }
             };
@@ -1850,6 +1933,7 @@ async fn main() -> Result<(), BoxError> {
                         error = %e,
                         "cert reload failed; continuing with previous config and certificates",
                     );
+                    metrics::record_config_reload(false);
                     continue;
                 }
             };
@@ -1865,6 +1949,7 @@ async fn main() -> Result<(), BoxError> {
                         error = %e,
                         "default-cert reload failed; continuing with previous config and certificates",
                     );
+                    metrics::record_config_reload(false);
                     continue;
                 }
             };
@@ -1898,6 +1983,7 @@ async fn main() -> Result<(), BoxError> {
                     .as_ref()
                     .unwrap_or(&ratelimit::Limits::default()),
             )));
+            metrics::record_config_reload(true);
 
             tracing::info!(
                 domains = new_config.domains.len(),
@@ -2694,6 +2780,97 @@ service:
 "#;
         let err = Config::from_str(yaml).unwrap_err().to_string();
         assert!(err.contains("require a `name`"), "got: {err}");
+    }
+
+    // --- `service` observability endpoints ----------------------------------
+
+    #[test]
+    fn config_from_str_defaults_metrics_on_with_standard_paths() {
+        let yaml = r#"
+service:
+  name: service.local
+"#;
+        let cfg = Config::from_str(yaml).unwrap();
+        let svc = cfg.service.as_ref().unwrap();
+        assert!(svc.metrics, "metrics are on unless a config turns them off");
+        assert_eq!(svc.metrics_path, "/metrics");
+        assert_eq!(svc.health_path, "/health");
+    }
+
+    #[test]
+    fn service_config_default_matches_the_serde_defaults() {
+        let svc = ServiceConfig::default();
+        assert!(svc.metrics);
+        assert_eq!(svc.metrics_path, "/metrics");
+        assert_eq!(svc.health_path, "/health");
+    }
+
+    #[test]
+    fn config_from_str_parses_disabled_metrics_and_custom_paths() {
+        let yaml = r#"
+service:
+  name: service.local
+  metrics: false
+  metrics_path: /-/prom
+  health_path: /-/live
+"#;
+        let cfg = Config::from_str(yaml).unwrap();
+        let svc = cfg.service.as_ref().unwrap();
+        assert!(!svc.metrics);
+        assert_eq!(svc.metrics_path, "/-/prom");
+        assert_eq!(svc.health_path, "/-/live");
+    }
+
+    #[test]
+    fn config_from_str_rejects_service_path_without_leading_slash() {
+        for (field, yaml) in [
+            (
+                "metrics_path",
+                "service:\n  name: service.local\n  metrics_path: metrics\n",
+            ),
+            (
+                "health_path",
+                "service:\n  name: service.local\n  health_path: health\n",
+            ),
+        ] {
+            let err = Config::from_str(yaml).unwrap_err().to_string();
+            assert!(err.contains(field), "got: {err}");
+            assert!(err.contains("must be a path starting with"), "got: {err}");
+        }
+    }
+
+    #[test]
+    fn config_from_str_rejects_service_path_of_root() {
+        let yaml = r#"
+service:
+  name: service.local
+  metrics_path: /
+"#;
+        let err = Config::from_str(yaml).unwrap_err().to_string();
+        assert!(err.contains("metrics_path"), "got: {err}");
+    }
+
+    #[test]
+    fn config_from_str_rejects_service_path_colliding_with_status() {
+        let yaml = r#"
+service:
+  name: service.local
+  health_path: /status
+"#;
+        let err = Config::from_str(yaml).unwrap_err().to_string();
+        assert!(err.contains("fixed JSON status page"), "got: {err}");
+    }
+
+    #[test]
+    fn config_from_str_rejects_service_paths_that_collide() {
+        let yaml = r#"
+service:
+  name: service.local
+  metrics_path: /probe
+  health_path: /probe
+"#;
+        let err = Config::from_str(yaml).unwrap_err().to_string();
+        assert!(err.contains("must differ"), "got: {err}");
     }
 
     // --- top-level / general validation -------------------------------------
