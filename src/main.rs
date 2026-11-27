@@ -56,15 +56,44 @@ use rama::tls::server::{InputWithClientHello, PeekTlsClientHelloService};
 use rama::{Layer, Service};
 
 use std::convert::Infallible;
+use std::io::Write as _;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use x509_parser::prelude::ASN1Time;
 
 // ---------------------------------------------------------------------------
 // Config
 // ---------------------------------------------------------------------------
+//
+// Three properties of this layer exist purely to make a broken config easy to
+// diagnose, because that is where operators lose the most time:
+//
+//   1. Every struct denies unknown fields. Without it a misspelled key
+//      (`proxy_pas`) is silently dropped and the proxy happily serves the
+//      previous default, which looks like a routing bug rather than a typo.
+//   2. Every error names its location: a `serde_norway` parse error carries
+//      the line/column of the entry it failed on (`config.yaml:12:5: unknown
+//      field ...`), and validation errors name the entry they are about
+//      (`domains[2] "app.example.com": ...`).
+//   3. `--dump-config` prints the effective configuration — normalised,
+//      sorted, defaults filled in — so "what is it *actually* running" is one
+//      command rather than an inference from the file.
+
+/// Maximum length of a presentation-form DNS name, in bytes: the 255-octet
+/// wire-format limit minus the root label and the length octets (RFC 1035
+/// §2.3.4, RFC 1123 §2.1).
+const MAX_HOSTNAME_LEN: usize = 253;
+
+/// Maximum length of one DNS label (RFC 1035 §2.3.4).
+const MAX_LABEL_LEN: usize = 63;
 
 /// One entry in the top-level `domains` list of `config.yaml`.
+///
+/// Unknown keys are a parse error: the schema is closed so that a typo such as
+/// `location:` for `locations:` is reported with the field name and the
+/// accepted alternatives instead of being silently ignored.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DomainConfig {
     /// The SNI hostname / HTTP `Host` this entry serves.
     pub name: String,
@@ -112,7 +141,10 @@ pub struct DomainConfig {
 /// `<certs_dir>/default/{fullchain,privkey}.pem` when `cert_path`/`key_path`
 /// are omitted. It supports the same `locations` blocks and
 /// `forward_host` / `forward_port` options.
+///
+/// Unknown keys are a parse error, as for [`DomainConfig`].
 #[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DefaultConfig {
     /// nginx-style `location` blocks for the catch-all host. Same semantics as
     /// [`DomainConfig::locations`]. A `default` section with no locations
@@ -157,7 +189,10 @@ pub struct DefaultConfig {
 /// or fail-closed if no `default` is set) is answered by the proxy with the
 /// hello world instead. When `true`, a configured `default` backend is
 /// effectively shadowed for the "no domain" path.
+///
+/// Unknown keys are a parse error, as for [`DomainConfig`].
 #[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ServiceConfig {
     /// The reserved hostname the proxy serves itself (e.g. `dashboard.example.com`).
     /// Must not also be listed under `domains` (a domain is either proxied
@@ -183,7 +218,11 @@ pub struct ServiceConfig {
 }
 
 /// The full `config.yaml`.
+///
+/// The schema is closed at every level: an unknown key anywhere fails the
+/// parse and names the field, so a typo cannot silently do nothing.
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Config {
     /// The configured domains. Optional in the file so a config with only a
     /// `default` catch-all (a pure catch-all proxy) is valid; the empty
@@ -200,11 +239,17 @@ struct Config {
     service: Option<ServiceConfig>,
 }
 
-/// Resolve a domain's (or the `default` section's) raw [`proxy::Location`]
-/// list into the sorted, validated [`proxy::RouteConfig`] form: normalize each
-/// location's path, resolve its `proxy_pass`/`return` action, sort
+/// Resolve a host's raw [`proxy::Location`] list into the sorted, validated
+/// [`proxy::RouteConfig`] form: normalize each location's path, resolve its
+/// `proxy_pass`/`return` action, validate the resolved backend authority, sort
 /// longest-path-first, and reject duplicate paths. Shared by the startup load
 /// and SIGHUP reload.
+///
+/// `owner` names the host in every error (`domains[0] "app.example.com"`, or
+/// `the default section`), and each location error carries its own index on top
+/// of that (`locations[1]: ...`) so a message identifies exactly one entry
+/// without quoting a line number. All locations are checked before returning,
+/// so one run reports every mistake in a host instead of only the first.
 fn build_route_config(
     locations: &[proxy::Location],
     forward_host: bool,
@@ -212,9 +257,36 @@ fn build_route_config(
     owner: &str,
 ) -> Result<proxy::RouteConfig, BoxError> {
     let mut resolved: Vec<proxy::ResolvedLocation> = Vec::with_capacity(locations.len());
-    for loc in locations {
-        let normalized = normalize_path_prefix(&loc.path, owner)?;
-        resolved.push(proxy::resolve_location(loc, &normalized)?);
+    let mut problems: Vec<String> = Vec::new();
+    for (i, loc) in locations.iter().enumerate() {
+        let at = format!("{owner}: locations[{i}]");
+        let normalized = match normalize_path_prefix(&loc.path, owner) {
+            Ok(p) => p,
+            Err(e) => {
+                problems.push(format!("{at}: {e}"));
+                continue;
+            }
+        };
+        let location = match proxy::resolve_location(loc, &normalized) {
+            Ok(l) => l,
+            Err(e) => {
+                problems.push(format!("{at}: {e}"));
+                continue;
+            }
+        };
+        // The authority is stored verbatim as the connection target, so a port
+        // that is not a port (or a `user:pass@` prefix, which nothing here
+        // understands) has to be rejected now rather than at the first request.
+        if let proxy::Action::Proxy { authority, .. } = &location.action
+            && let Err(why) = validate_backend_authority(authority)
+        {
+            problems.push(format!("{at}: proxy_pass authority {authority:?}: {why}"));
+            continue;
+        }
+        resolved.push(location);
+    }
+    if !problems.is_empty() {
+        return Err(problems.join("\n").into());
     }
     // Longest path first so the proxy's first match is the longest match.
     resolved.sort_by_key(|l| std::cmp::Reverse(l.path.len()));
@@ -242,12 +314,20 @@ fn build_route_config(
 /// initial startup load and the SIGHUP hot-reload path so both produce the
 /// exact same structure.
 fn build_backend_map(config: &Config) -> Result<HashMap<String, proxy::RouteConfig>, BoxError> {
-    let mut map = HashMap::new();
-    for d in &config.domains {
-        let rc = build_route_config(&d.locations, d.forward_host, d.forward_port, &d.name)?;
+    let mut map = HashMap::with_capacity(config.domains.len());
+    for (i, d) in config.domains.iter().enumerate() {
+        let owner = domain_label(i, d);
+        let rc = build_route_config(&d.locations, d.forward_host, d.forward_port, &owner)?;
         map.insert(d.name.clone(), rc);
     }
     Ok(map)
+}
+
+/// How a `domains` entry is named in an error: its index in the YAML list plus
+/// the host it configures (`domains[2] "app.example.com"`). The index survives
+/// name normalisation, and the name says which host the repair concerns.
+fn domain_label(index: usize, domain: &DomainConfig) -> String {
+    format!("domains[{index}] {:?}", domain.name)
 }
 
 /// Build the set of known domain names from a parsed config. Used by the
@@ -281,113 +361,173 @@ fn build_default_route_config(config: &Config) -> Result<Option<proxy::RouteConf
 }
 
 impl Config {
+    /// Read, parse, validate and normalise the config at `path`. Every error
+    /// names the file (and, for a parse error, the line and column), because a
+    /// config error is only ever actionable in terms of the file on disk.
     fn load(path: &Path) -> Result<Self, BoxError> {
+        let label = path.display().to_string();
         let text = std::fs::read_to_string(path)
-            .context(format!("read config file {}", path.display()))?;
-        Self::from_str(&text)
+            .map_err(|e| format!("{label}: cannot read config file: {e}"))?;
+        Self::from_str_labelled(&text, &label)
     }
 
     /// Parse a config from a YAML string, then validate and normalize it.
     /// Extracted from [`load`] so the parse/validate/normalize pipeline is
     /// testable without touching the filesystem (see the `#[cfg(test)]`
-    /// module at the bottom of this file).
+    /// module at the bottom of this file). Errors are prefixed with the
+    /// placeholder path `config.yaml`, since a string has no path; [`load`]
+    /// passes the real one so operators always see the file to open.
+    #[cfg(test)]
+    fn from_str(text: &str) -> Result<Self, BoxError> {
+        Self::from_str_labelled(text, "config.yaml")
+    }
+
+    /// The one parse + validate + normalise pipeline, labelled with the source
+    /// the text came from (`config.yaml`, or the real path for a disk load).
     ///
     /// Steps:
-    ///   - reject a config with neither domains nor a `default` catch-all
-    ///     (startup must fail loudly, not serve nothing);
-    ///   - normalize each domain name to canonical lowercase, stripping any
+    ///   - parse with a closed schema and render any parse error as
+    ///     `<label>:<line>:<col>: <message>` (see [`locate_parse_error`]);
+    ///   - normalize each hostname to canonical lowercase, stripping any
     ///     trailing FQDN dot — done once here so the cert store's SNI lookup,
     ///     the backends map, the fingerprint logger, and the proxy's Host/SNI
     ///     comparison all share one canonical key (RFC 1035 §3.1, RFC 6066 §3);
-    ///   - validate + resolve the `locations` of every domain and of the
-    ///     `default` section (normalize the `path`, parse each
-    ///     `proxy_pass` URL / `return`, reject duplicate paths) so a bad
-    ///     location fails config load — including `--validate`.
-    fn from_str(text: &str) -> Result<Self, BoxError> {
-        let mut cfg: Config = serde_norway::from_str(text).context("parse config.yaml")?;
-        // Refuse to serve nothing. A config must define at least one proxied domain,
-        // OR (solely) a `default` catch-all, OR a reserved `service` domain —
-        // otherwise startup would bind the ports but route (and TLS-terminate)
-        // nothing.
-        if cfg.domains.is_empty()
-            && cfg.default.is_none()
-            && cfg
+    ///   - validate everything that can be validated without touching disk
+    ///     (hostname syntax, the `default`/`service` rules, duplicate names,
+    ///     every location's path and action) and report *all* the problems at
+    ///     once rather than one per restart.
+    fn from_str_labelled(text: &str, label: &str) -> Result<Self, BoxError> {
+        let mut cfg: Config = serde_norway::from_str(text)
+            .map_err(|e| format!("{label}: {}", locate_parse_error(&e)))?;
+        cfg.normalize_names();
+        let problems = cfg.validate();
+        if problems.is_empty() {
+            return Ok(cfg);
+        }
+        Err(problems
+            .iter()
+            .map(|p| format!("{label}: {p}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+            .into())
+    }
+
+    /// Canonicalize every configured hostname in place. Doing it once, here,
+    /// is what lets every later consumer (cert store, backends map, fingerprint
+    /// log, Host/SNI comparison) key off the same string.
+    fn normalize_names(&mut self) {
+        for d in &mut self.domains {
+            d.name = normalize_domain_name(&d.name);
+        }
+        if let Some(service) = &mut self.service
+            && let Some(name) = &mut service.name
+        {
+            *name = normalize_domain_name(name);
+        }
+    }
+
+    /// Every problem with this (already normalised) config, in file order:
+    /// `domains[2] "app.example.com": ...`. Shared by the startup load, a
+    /// SIGHUP reload and `--validate`, so all three report identical messages.
+    fn validate(&self) -> Vec<String> {
+        let mut problems: Vec<String> = Vec::new();
+
+        // Refuse to serve nothing. Startup would otherwise bind :443 and
+        // terminate TLS for no host at all: a config must define at least one
+        // proxied domain, a `default` catch-all, or a reserved `service` name.
+        let routable = !self.domains.is_empty()
+            || self.default.is_some()
+            || self
                 .service
                 .as_ref()
                 .and_then(|s| s.name.as_deref())
-                .is_none()
-        {
-            return Err(
-                "config.yaml defines no domains, no default catch-all, and no service name".into(),
+                .is_some();
+        if !routable {
+            problems.push(
+                "no routable domain: add a `domains` entry, a `default` section, \
+                 or a `service.name`"
+                    .to_string(),
             );
         }
-        for d in &mut cfg.domains {
-            d.name = normalize_domain_name(&d.name);
+
+        // Hostname syntax first: a name with a scheme or a port can never
+        // match an SNI, so it is a typo, and everything below assumes a real
+        // hostname.
+        for (i, d) in self.domains.iter().enumerate() {
+            let at = domain_label(i, d);
+            if let Err(why) = validate_hostname(&d.name) {
+                problems.push(format!("{at}: {why}"));
+            }
         }
 
-        // Normalize + validate the optional `service` reserved name.
-        if let Some(service) = &mut cfg.service {
-            if let Some(name) = &mut service.name {
-                *name = normalize_domain_name(name);
-                if name.is_empty() {
-                    return Err("service name must be a non-empty hostname".into());
+        // Two `domains` entries with the same name would silently last-wins in
+        // the backends HashMap. (Checked after normalization so `Example.COM`
+        // and `example.com.` are caught as the same domain.)
+        let mut seen = HashSet::new();
+        for (i, d) in self.domains.iter().enumerate() {
+            if !seen.insert(d.name.as_str()) {
+                problems.push(format!(
+                    "{}: duplicate domain entry: each domain name must be unique",
+                    domain_label(i, d)
+                ));
+            }
+        }
+
+        // The reserved `service` section: it must reserve something, its name
+        // must be a hostname no proxied domain claims, and its cert paths only
+        // mean anything with a name to serve.
+        if let Some(service) = &self.service {
+            let name = service.name.as_deref();
+            if let Some(name) = name {
+                if let Err(why) = validate_hostname(name) {
+                    problems.push(format!("service.name {name:?}: {why}"));
+                }
+                if self.domains.iter().any(|d| d.name == name) {
+                    problems.push(format!(
+                        "service.name {name:?}: also configured as a proxied domain: a \
+                         domain cannot be both proxied and reserved"
+                    ));
+                }
+            } else {
+                if !service.reserve_default {
+                    problems.push(
+                        "service: reserves nothing: set `name`, `reserve_default`, or both"
+                            .to_string(),
+                    );
+                }
+                if service.reserve_default {
+                    problems.push(
+                        "service: `reserve_default: true` requires a `name` to serve".to_string(),
+                    );
+                }
+                if service.cert_path.is_some() || service.key_path.is_some() {
+                    problems
+                        .push("service: cert_path/key_path require a `name` to serve".to_string());
                 }
             }
-            // The section must reserve *something*.
-            if service.name.is_none() && !service.reserve_default {
-                return Err(
-                    "service reserves nothing: set `name`, `reserve_default`, or both".into(),
-                );
-            }
-            // cert_path/key_path only make sense when there is a name to serve.
-            if service.name.is_none() && (service.cert_path.is_some() || service.key_path.is_some())
+        }
+
+        // Locations: normalize the path, resolve the action, validate the
+        // backend authority, reject duplicate paths.
+        for (i, d) in self.domains.iter().enumerate() {
+            let owner = domain_label(i, d);
+            if let Err(e) = build_route_config(&d.locations, d.forward_host, d.forward_port, &owner)
             {
-                return Err("service cert_path/key_path require a `name` to serve".into());
-            }
-            // A domain is either proxied or reserved — never both.
-            if let Some(svc_name) = service.name.as_deref() {
-                if cfg.domains.iter().any(|d| d.name == svc_name) {
-                    return Err(format!(
-                        "service domain {svc_name:?} is also configured as a proxied \
-                         domain: a domain cannot be both proxied and reserved"
-                    )
-                    .into());
-                }
+                problems.extend(e.to_string().lines().map(str::to_string));
             }
         }
-
-        // Reject duplicate domain names. Two `domains` entries with the
-        // same name would silently last-wins in the backends HashMap, masking
-        // a config mistake. Fail loudly instead. (Checked after normalization
-        // so e.g. `Example.COM` and `example.com.` are caught as the same
-        // domain, not just byte-identical names.)
-        let mut seen_domains = HashSet::new();
-        for d in &cfg.domains {
-            if !seen_domains.insert(d.name.clone()) {
-                return Err(format!(
-                    "duplicate domain entry for \"{}\": each domain name must be unique",
-                    d.name
-                )
-                .into());
-            }
-        }
-
-        // Validate + resolve every location (normalize the `path`, parse each
-        // `proxy_pass` URL / `return`, reject duplicate paths). Done at config
-        // load so a bad location fails loudly — including `--validate`, which
-        // only parses (it never builds the live ArcSwap maps).
-        for d in &cfg.domains {
-            build_route_config(&d.locations, d.forward_host, d.forward_port, &d.name)?;
-        }
-        if let Some(default) = &cfg.default {
-            build_route_config(
+        if let Some(default) = &self.default
+            && let Err(e) = build_route_config(
                 &default.locations,
                 default.forward_host,
                 default.forward_port,
                 "the default section",
-            )?;
+            )
+        {
+            problems.extend(e.to_string().lines().map(str::to_string));
         }
-        Ok(cfg)
+
+        problems
     }
 
     /// Load the config from `path`. If the file does not exist, create the
@@ -410,6 +550,158 @@ impl Config {
         }
         Self::load(path)
     }
+}
+
+/// Render a `serde_norway` parse error with its position in front:
+/// `12:5: unknown field \`proxy_pas\`, expected one of ...`. serde appends the
+/// position to the message itself ("... at line 12 column 5"); hoisting it into
+/// the prefix is what makes the error read like a compiler diagnostic, and lets
+/// [`Config::load`] put the file name in front of one consistent shape.
+///
+/// The position is the start of the YAML node that failed — the mapping holding
+/// the unknown key — not the key's own line, because that is the mark serde
+/// records while scanning.
+fn locate_parse_error(err: &serde_norway::Error) -> String {
+    let Some(location) = err.location() else {
+        return err.to_string();
+    };
+    let (line, column) = (location.line(), location.column());
+    let suffix = format!(" at line {line} column {column}");
+    let message = err.to_string();
+    let message = message.strip_suffix(&suffix).unwrap_or(&message);
+    format!("{line}:{column}: {message}")
+}
+
+/// Validate one hostname as it may appear in an SNI and an HTTP `Host` value.
+///
+/// The rules are the DNS hostname rules of RFC 1123 §2.1 (a letter or digit
+/// first and last in each label, letters/digits/hyphens inside, at most 63
+/// bytes per label and 253 in total), plus the two shapes this proxy accepts on
+/// top of them:
+///
+///   - a leading `*.` wildcard label (`*.example.com`), which the route lookup
+///     matches against one leftmost label;
+///   - nothing else. No scheme, no port, no path, no trailing dot (the caller
+///     strips that one before normalisation), no underscore.
+///
+/// The name passed in must already be normalised (lowercase, no trailing dot);
+/// [`Config::normalize_names`] does that before validation runs.
+fn validate_hostname(name: &str) -> Result<(), String> {
+    if name.is_empty() {
+        return Err("hostname must not be empty".to_string());
+    }
+    // A name is an SNI hostname and an HTTP Host value, never a URL. A scheme
+    // or path here silently never matches any client, so it is always a typo.
+    if name.contains("://") || name.contains('/') {
+        return Err("must be a bare hostname (no scheme, no path)".to_string());
+    }
+    if name.contains(':') {
+        return Err("must not include a port (the public port is always 443)".to_string());
+    }
+    if name.len() > MAX_HOSTNAME_LEN {
+        return Err(format!(
+            "is {} bytes long; the RFC 1123 limit is {MAX_HOSTNAME_LEN}",
+            name.len()
+        ));
+    }
+    let labels = match name.strip_prefix("*.") {
+        Some(suffix) => {
+            if suffix.is_empty() {
+                return Err("a wildcard needs a suffix (`*.example.com`)".to_string());
+            }
+            suffix
+        }
+        None => {
+            if name.contains('*') {
+                return Err(
+                    "only a whole left-most label may be a wildcard (`*.example.com`)".to_string(),
+                );
+            }
+            name
+        }
+    };
+    for label in labels.split('.') {
+        if label.is_empty() {
+            return Err("has an empty label (leading, trailing or doubled '.')".to_string());
+        }
+        if label.len() > MAX_LABEL_LEN {
+            return Err(format!(
+                "label {label:?} is {} bytes long; the RFC 1123 limit is {MAX_LABEL_LEN}",
+                label.len()
+            ));
+        }
+        if label.starts_with('-') || label.ends_with('-') {
+            return Err(format!("label {label:?} must not start or end with '-'"));
+        }
+        if let Some(bad) = label
+            .chars()
+            .find(|c| !(c.is_ascii_alphanumeric() || *c == '-'))
+        {
+            return Err(format!(
+                "label {label:?} contains {bad:?}, which is not a letter, digit or '-'"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Validate the `host[:port]` authority of a resolved `proxy_pass`.
+///
+/// The authority is used verbatim as the connection target, so anything that is
+/// not an address is a runtime failure waiting to happen: a non-numeric or
+/// out-of-range port, a second `:` (an unbracketed IPv6 literal), or HTTP
+/// userinfo, which rama's client would either ignore or send as a credential.
+/// A missing port is allowed — the client's default for the scheme applies.
+fn validate_backend_authority(authority: &str) -> Result<(), String> {
+    if authority.contains('@') {
+        return Err(
+            "must not contain userinfo (`user:pass@`); backend credentials are not supported"
+                .to_string(),
+        );
+    }
+    if authority.chars().any(char::is_whitespace) {
+        return Err("must not contain whitespace".to_string());
+    }
+    let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
+        let Some((literal, after)) = rest.split_once(']') else {
+            return Err("unterminated IPv6 literal (missing ']')".to_string());
+        };
+        if literal.is_empty() {
+            return Err("empty IPv6 literal".to_string());
+        }
+        match after {
+            "" => (literal, None),
+            after => match after.strip_prefix(':') {
+                Some(port) => (literal, Some(port)),
+                None => return Err("unexpected characters after the IPv6 literal".to_string()),
+            },
+        }
+    } else if authority.matches(':').count() > 1 {
+        return Err(
+            "contains more than one ':'; bracket IPv6 literals (`http://[::1]:8080`)".to_string(),
+        );
+    } else if let Some((host, port)) = authority.rsplit_once(':') {
+        (host, Some(port))
+    } else {
+        (authority, None)
+    };
+    if host.is_empty() {
+        return Err("missing host".to_string());
+    }
+    if let Some(port) = port {
+        if port.is_empty() {
+            return Err("missing port after ':'".to_string());
+        }
+        if !port.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(format!("port {port:?} is not a number"));
+        }
+        match port.parse::<u16>() {
+            Ok(0) => return Err("port 0 is not a connectable port".to_string()),
+            Ok(_) => {}
+            Err(_) => return Err(format!("port {port} is out of range (1-65535)")),
+        }
+    }
+    Ok(())
 }
 
 /// Canonicalize a configured domain name: ASCII-lowercase, strip a single
@@ -436,6 +728,407 @@ fn normalize_path_prefix(prefix: &str, owner: &str) -> Result<String, BoxError> 
         prefix
     };
     Ok(p.to_string())
+}
+
+// ---------------------------------------------------------------------------
+// Config reporting: --dump-config and --validate
+// ---------------------------------------------------------------------------
+
+/// The `--dump-config` view of the configuration the process would serve.
+///
+/// It uses the same schema `config.yaml` uses, so a dump can be diffed against
+/// the file or fed straight back in as a config, but everything the loader
+/// would otherwise resolve silently is spelled out: hostnames normalised,
+/// domains sorted by name, locations longest-path-first, `path` and the
+/// `forward_*` booleans defaulted, and each `proxy_pass` rewritten from the
+/// *resolved* action — the scheme and authority the proxy will connect to, not
+/// the string that was typed.
+#[derive(Debug, PartialEq, Serialize)]
+struct EffectiveConfig {
+    domains: Vec<EffectiveDomain>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    default: Option<EffectiveDefault>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    service: Option<EffectiveService>,
+}
+
+/// One `domains` entry in a [`EffectiveConfig`] dump.
+#[derive(Debug, PartialEq, Serialize)]
+struct EffectiveDomain {
+    name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cert_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    key_path: Option<String>,
+    forward_host: bool,
+    forward_port: bool,
+    locations: Vec<EffectiveLocation>,
+}
+
+/// The `default` catch-all in a [`EffectiveConfig`] dump.
+#[derive(Debug, PartialEq, Serialize)]
+struct EffectiveDefault {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cert_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    key_path: Option<String>,
+    forward_host: bool,
+    forward_port: bool,
+    locations: Vec<EffectiveLocation>,
+}
+
+/// The `service` section in a [`EffectiveConfig`] dump.
+#[derive(Debug, PartialEq, Serialize)]
+struct EffectiveService {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    reserve_default: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cert_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    key_path: Option<String>,
+}
+
+/// One location in a [`EffectiveConfig`] dump: the normalized path plus the
+/// action it resolved to, in the schema's own two spellings.
+#[derive(Debug, PartialEq, Serialize)]
+struct EffectiveLocation {
+    path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    proxy_pass: Option<String>,
+    #[serde(rename = "return", skip_serializing_if = "Option::is_none")]
+    return_: Option<EffectiveReturn>,
+}
+
+/// A resolved `return` action in the schema's shape: a bare status, or a status
+/// plus a redirect target.
+#[derive(Debug, PartialEq, Serialize)]
+#[serde(untagged)]
+enum EffectiveReturn {
+    Status(u16),
+    Redirect { status: u16, location: String },
+}
+
+/// Build the effective view of a validated config. Resolving the locations
+/// again is the point of the dump: the `proxy_pass` it prints is derived from
+/// [`proxy::Action`], so it shows what the URL was resolved *to*.
+fn effective_config(config: &Config) -> Result<EffectiveConfig, BoxError> {
+    let mut domains = Vec::with_capacity(config.domains.len());
+    for (i, d) in config.domains.iter().enumerate() {
+        let owner = domain_label(i, d);
+        let route = build_route_config(&d.locations, d.forward_host, d.forward_port, &owner)?;
+        domains.push(EffectiveDomain {
+            name: d.name.clone(),
+            cert_path: d.cert_path.clone(),
+            key_path: d.key_path.clone(),
+            forward_host: d.forward_host,
+            forward_port: d.forward_port,
+            locations: effective_locations(&route),
+        });
+    }
+    // Sorted by name so a diff of two dumps shows a config change, never a
+    // reordering: `domains` order carries no meaning at runtime.
+    domains.sort_by(|a, b| a.name.cmp(&b.name));
+    let default = match &config.default {
+        Some(default) => Some(EffectiveDefault {
+            cert_path: default.cert_path.clone(),
+            key_path: default.key_path.clone(),
+            forward_host: default.forward_host,
+            forward_port: default.forward_port,
+            locations: effective_locations(&build_route_config(
+                &default.locations,
+                default.forward_host,
+                default.forward_port,
+                "the default section",
+            )?),
+        }),
+        None => None,
+    };
+    let service = config.service.as_ref().map(|s| EffectiveService {
+        name: s.name.clone(),
+        reserve_default: s.reserve_default,
+        cert_path: s.cert_path.clone(),
+        key_path: s.key_path.clone(),
+    });
+    Ok(EffectiveConfig {
+        domains,
+        default,
+        service,
+    })
+}
+
+/// Render a resolved route's locations, longest path first (the order the
+/// proxy matches in).
+fn effective_locations(route: &proxy::RouteConfig) -> Vec<EffectiveLocation> {
+    route
+        .locations
+        .iter()
+        .map(|l| match &l.action {
+            proxy::Action::Proxy { https, authority } => EffectiveLocation {
+                path: l.path.clone(),
+                proxy_pass: Some(proxy_pass_url(*https, authority)),
+                return_: None,
+            },
+            proxy::Action::Return { status, location } => EffectiveLocation {
+                path: l.path.clone(),
+                proxy_pass: None,
+                return_: Some(match location {
+                    Some(target) => EffectiveReturn::Redirect {
+                        status: *status,
+                        location: target.clone(),
+                    },
+                    None => EffectiveReturn::Status(*status),
+                }),
+            },
+        })
+        .collect()
+}
+
+/// The `proxy_pass` URL that corresponds to a resolved backend action. The dump
+/// and the `--validate` report both render through it, so neither can disagree
+/// with what the proxy actually connects to.
+fn proxy_pass_url(https: bool, authority: &str) -> String {
+    let scheme = if https { "https" } else { "http" };
+    format!("{scheme}://{authority}")
+}
+
+/// Serialize the effective config as YAML for `--dump-config`.
+///
+/// A two-line comment header explains what the document is; comments cost
+/// nothing at parse time, so the output stays valid config that can be fed
+/// back in, while a human diffing it knows the `proxy_pass` values are the
+/// resolved backends rather than an echo of the file.
+fn dump_effective_config(config: &Config) -> Result<String, BoxError> {
+    let effective = effective_config(config)?;
+    let body = serde_norway::to_string(&effective)
+        .map_err(|e| format!("cannot render the effective config as YAML: {e}"))?;
+    Ok(format!(
+        "# cauterp effective configuration (cauterp --dump-config).\n\
+         # Normalised: sorted, defaults filled in, proxy_pass shown as resolved.\n\
+         {body}"
+    ))
+}
+
+/// Render a resolved action for the `--validate` report.
+fn describe_action(action: &proxy::Action) -> String {
+    match action {
+        proxy::Action::Proxy { https, authority } => {
+            format!("proxy {}", proxy_pass_url(*https, authority))
+        }
+        proxy::Action::Return { status, location } => match location {
+            Some(target) => format!("return {status} -> {target}"),
+            None => format!("return {status}"),
+        },
+    }
+}
+
+/// Resolve a cert/key file the way the cert store does (explicit path wins,
+/// otherwise the `<certs_dir>/<host>/<file>` convention), so the report names
+/// the file that will actually be read.
+fn resolve_cert_file(explicit: Option<&str>, certs_dir: &Path, host: &str, file: &str) -> PathBuf {
+    match explicit {
+        Some(path) => PathBuf::from(path),
+        None => certs_dir.join(host).join(file),
+    }
+}
+
+/// Format a certificate's not-after as `YYYY-MM-DD (N days left)`.
+///
+/// The absolute date is what `openssl x509 -enddate` shows, so it can be
+/// compared with the cert on disk; the remaining days are the number an
+/// operator acts on. UTC, so the report reads the same everywhere.
+fn describe_expiry(not_after: &ASN1Time) -> String {
+    let expiry = not_after.timestamp();
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    let days = (expiry - now).div_euclid(86_400);
+    let format = time::macros::format_description!("[year]-[month]-[day]");
+    let date = time::OffsetDateTime::from_unix_timestamp(expiry)
+        .ok()
+        .and_then(|dt| dt.format(&format).ok())
+        .unwrap_or_else(|| not_after.to_string());
+    if days < 0 {
+        format!("{date} (EXPIRED)")
+    } else {
+        format!("{date} ({days} days left)")
+    }
+}
+
+/// The shared front half of `--validate` and `--dump-config`: load the existing
+/// config, then either print the effective config or the validation report.
+///
+/// A config that does not parse or validate is the entire output of these modes
+/// — the message already names the file and, for a parse error, the line and
+/// column — so it is printed as-is and the process exits non-zero.
+fn inspect_config(cli: &Cli) -> Result<(), BoxError> {
+    let config = match Config::load(&cli.config) {
+        Ok(config) => config,
+        Err(e) => {
+            eprintln!("config INVALID: {e}");
+            std::process::exit(1);
+        }
+    };
+    if cli.dump_config {
+        match dump_effective_config(&config) {
+            Ok(yaml) => print!("{yaml}"),
+            Err(e) => {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+        }
+        return Ok(());
+    }
+    report_validation(&config, &cli.config, &cli.certs_dir)
+}
+
+/// `--validate`: render the report, print any failures, and return an error
+/// when anything is wrong (so the exit code is non-zero).
+///
+/// The caller only gets here with a config that already parsed and validated
+/// (any config problem was printed individually before this ran), and the cert
+/// check comes after the config facts rather than instead of them — so a
+/// missing certs directory can never hide a config error.
+fn report_validation(
+    config: &Config,
+    config_path: &Path,
+    certs_dir: &Path,
+) -> Result<(), BoxError> {
+    let mut out = std::io::stdout();
+    let errors = render_validation(&mut out, config, config_path, certs_dir);
+    // Flush before the error lines: when stdout is a pipe it is block-buffered,
+    // and a report that arrives after its own failures reads as a contradiction.
+    let _ = out.flush();
+    if errors.is_empty() {
+        return Ok(());
+    }
+    for e in &errors {
+        eprintln!("error: {e}");
+    }
+    Err(format!("{} problem(s) found; not safe to deploy", errors.len()).into())
+}
+
+/// Write the `--validate` report and return everything that failed.
+///
+/// Takes the sink as a parameter (rather than printing directly) so the report
+/// text is testable without a certificate directory, and so the error list is
+/// separate from the report body: the report goes to stdout — it describes what
+/// the config resolved to even when certs are missing — and the errors reach
+/// stderr as a list, all of them, not the first one.
+fn render_validation(
+    out: &mut impl std::io::Write,
+    config: &Config,
+    config_path: &Path,
+    certs_dir: &Path,
+) -> Vec<String> {
+    let location_count: usize = config.domains.iter().map(|d| d.locations.len()).sum();
+    let _ = writeln!(out, "config OK: {}", config_path.display());
+    let _ = writeln!(
+        out,
+        "domains: {}, locations: {}{}{}",
+        config.domains.len(),
+        location_count,
+        if config.default.is_some() {
+            ", default: yes"
+        } else {
+            ""
+        },
+        if config.service.is_some() {
+            ", service: yes"
+        } else {
+            ""
+        },
+    );
+
+    let mut errors: Vec<String> = Vec::new();
+    // One pass over every configured cert (plus the reserved service domain's),
+    // reading and parsing the chain and key exactly as startup would.
+    let expiry = match tls::build_cert_maps(&config.domains, certs_dir, config.service.as_ref()) {
+        Ok((_, expiry)) => Some(expiry),
+        Err(e) => {
+            errors.push(format!("certificates: {e}"));
+            None
+        }
+    };
+
+    for (i, d) in config.domains.iter().enumerate() {
+        let _ = writeln!(out);
+        let _ = writeln!(out, "{}", d.name);
+        let cert = resolve_cert_file(d.cert_path.as_deref(), certs_dir, &d.name, "fullchain.pem");
+        let _ = writeln!(out, "  cert: {}", cert.display());
+        match expiry.as_ref().and_then(|e| e.get(&d.name)) {
+            Some(not_after) => {
+                let _ = writeln!(out, "  expires: {}", describe_expiry(not_after));
+            }
+            None => {
+                let _ = writeln!(out, "  expires: not loaded");
+            }
+        }
+        if let Ok(route) = build_route_config(
+            &d.locations,
+            d.forward_host,
+            d.forward_port,
+            &domain_label(i, d),
+        ) {
+            for l in &route.locations {
+                let _ = writeln!(out, "  {:<12} {}", l.path, describe_action(&l.action));
+            }
+        }
+    }
+
+    if let Some(default) = &config.default {
+        let _ = writeln!(out);
+        let _ = writeln!(out, "default (catch-all)");
+        match tls::build_default_cert_config(Some(default), certs_dir) {
+            Ok((_, Some((path, not_after)))) => {
+                let _ = writeln!(out, "  cert: {}", path.display());
+                let _ = writeln!(out, "  expires: {}", describe_expiry(&not_after));
+            }
+            Ok((_, None)) => {}
+            Err(e) => {
+                let cert = resolve_cert_file(
+                    default.cert_path.as_deref(),
+                    certs_dir,
+                    "default",
+                    "fullchain.pem",
+                );
+                let _ = writeln!(out, "  cert: {}", cert.display());
+                errors.push(format!("default certificate: {e}"));
+            }
+        }
+    }
+
+    if let Some(service) = &config.service
+        && let Some(name) = service.name.as_deref()
+    {
+        let _ = writeln!(out);
+        let _ = writeln!(
+            out,
+            "service (reserved domain, proxy answers itself): {name}"
+        );
+        let cert = resolve_cert_file(
+            service.cert_path.as_deref(),
+            certs_dir,
+            name,
+            "fullchain.pem",
+        );
+        let _ = writeln!(out, "  cert: {}", cert.display());
+        match expiry.as_ref().and_then(|e| e.get(name)) {
+            Some(not_after) => {
+                let _ = writeln!(out, "  expires: {}", describe_expiry(not_after));
+            }
+            None => {
+                let _ = writeln!(out, "  expires: not loaded");
+            }
+        }
+    }
+
+    let _ = writeln!(out);
+    if errors.is_empty() {
+        let loaded = expiry.as_ref().map(|e| e.len()).unwrap_or(0);
+        let _ = writeln!(out, "OK: config valid, {loaded} certificate(s) loaded");
+    } else {
+        let _ = writeln!(out, "FAILED: {} problem(s) with certificates", errors.len());
+    }
+    errors
 }
 
 // ---------------------------------------------------------------------------
@@ -586,14 +1279,26 @@ struct Cli {
     #[arg(long, env = "CAUTERP_SHUTDOWN_GRACE_SECS", default_value = "5")]
     shutdown_grace_secs: u64,
 
-    /// Validate config and certificates, then exit (do not bind or serve).
-    /// Exits 0 if config + certs load cleanly, non-zero on any error. Useful
-    /// for CI: catch a bad config before it reaches the box. The config file
-    /// must already exist (`--validate` does NOT auto-create a default config,
-    /// unlike a normal start). Port availability is NOT checked (that's runtime
-    /// state, not config correctness).
+    /// Validate config and certificates, print a report, then exit (do not
+    /// bind or serve). Exits 0 if config + certs load cleanly, non-zero on any
+    /// error, and prints every problem it found rather than only the first.
+    /// Useful for CI: catch a bad config before it reaches the box. The config
+    /// file must already exist (`--validate` does NOT auto-create a default
+    /// config, unlike a normal start). Port availability is NOT checked (that's
+    /// runtime state, not config correctness).
     #[arg(long)]
     validate: bool,
+
+    /// Print the effective configuration as YAML on stdout and exit 0 (do not
+    /// bind or serve). The dump shows what the process would actually run:
+    /// hostnames normalised, domains sorted, locations longest-path-first,
+    /// defaults filled in, and every `proxy_pass` rendered from the action it
+    /// resolved to. It is valid config in the same schema, so it can be diffed
+    /// against the file or fed back in with `--config`. Like `--validate`, it
+    /// requires the config file to exist and does not auto-create one.
+    /// Certificates are not read.
+    #[arg(long, conflicts_with = "validate")]
+    dump_config: bool,
 }
 
 /// The default config written to disk when `--config` points at a non-existent
@@ -601,6 +1306,11 @@ struct Cli {
 /// setup (the domain's cert must still be provided before it will serve).
 const DEFAULT_CONFIG: &str = "\
 # cauterp configuration file (YAML).
+#
+# Unknown keys are an error: a misspelled key is reported with its line and
+# column instead of being silently ignored. Two read-only checks help:
+#   cauterp --validate     check this file and the certificates, then exit
+#   cauterp --dump-config  print the configuration as cauterp resolved it
 #
 # `domains` maps each domain (the TLS SNI hostname, and the HTTP Host header)
 # to one or more nginx-style `locations` blocks that decide where matching
@@ -833,6 +1543,14 @@ async fn main() -> Result<(), BoxError> {
     // Parse CLI args first so --help / --version work before anything else.
     let cli = Cli::parse();
 
+    // `--dump-config` and `--validate` are read-only inspections of an existing
+    // file: they run before logging is initialised, so a log directory the
+    // caller cannot write (the default is /var/log/cauterp) never stands
+    // between an operator and a config report.
+    if cli.dump_config || cli.validate {
+        return inspect_config(&cli);
+    }
+
     // Initialise logging (daily-rotating access.log + error.log, gzip archival).
     // The guards must live for the duration of the program. If the log directory
     // is not writable, exit with a clear message to stderr/journald instead of
@@ -849,14 +1567,9 @@ async fn main() -> Result<(), BoxError> {
         "cauterp starting",
     );
 
-    // Load config. In --validate mode the file MUST exist (no auto-create):
-    // validating a default config we just wrote would be meaningless. In normal
-    // mode, auto-create a default config on a fresh system (zero-setup).
-    let config = if cli.validate {
-        Config::load(&cli.config)?
-    } else {
-        Config::load_or_create(&cli.config)?
-    };
+    // A normal start auto-creates a default config on a fresh system (zero
+    // setup); the inspection modes above never create one.
+    let config = Config::load_or_create(&cli.config)?;
 
     let domain_names: HashSet<String> = build_domain_names(&config);
     let backends: HashMap<String, proxy::RouteConfig> =
@@ -893,17 +1606,6 @@ async fn main() -> Result<(), BoxError> {
     // Also check the `default` catch-all cert's status at startup.
     if let Some((path, not_after)) = cert_store.default_expiry.load().as_ref() {
         tls::check_default_cert_expiry(path, not_after, true);
-    }
-
-    // --validate: config parsed, normalized, duplicate-checked, and certs
-    // loaded + expiry-checked. Nothing left to validate — ports and binding
-    // are runtime state, not config correctness. Exit 0.
-    if cli.validate {
-        tracing::info!(
-            domains = config.domains.len(),
-            "config and certificates validated successfully",
-        );
-        return Ok(());
     }
 
     // Clone the data the periodic monitor and SIGHUP handler need before
@@ -1042,10 +1744,18 @@ async fn main() -> Result<(), BoxError> {
             // 1. Re-read + parse + validate config.yaml (strict: file must
             //    exist, no auto-create — we're already running, so it existed
             //    at startup).
+            //
+            // Every failure below names the stage that gave up and the path it
+            // was reading. "reload failed" on its own has cost hours of guessing
+            // between a YAML typo and an unreadable certificate; a config parse
+            // message already carries `<path>:<line>:<column>:`, so the stage
+            // field is what separates the two halves of the reload.
             let new_config = match Config::load(&reload_config_path) {
                 Ok(c) => c,
                 Err(e) => {
                     tracing::error!(
+                        stage = "config parse",
+                        path = %reload_config_path.display(),
                         error = %e,
                         "config reload failed; continuing with previous config and certificates",
                     );
@@ -1061,6 +1771,8 @@ async fn main() -> Result<(), BoxError> {
                 Ok(m) => m,
                 Err(e) => {
                     tracing::error!(
+                        stage = "routing build",
+                        path = %reload_config_path.display(),
                         error = %e,
                         "routing config reload failed; continuing with previous config and certificates",
                     );
@@ -1072,6 +1784,8 @@ async fn main() -> Result<(), BoxError> {
                 Ok(r) => r,
                 Err(e) => {
                     tracing::error!(
+                        stage = "routing build",
+                        path = %reload_config_path.display(),
                         error = %e,
                         "default routing config reload failed; continuing with previous config and certificates",
                     );
@@ -1091,6 +1805,8 @@ async fn main() -> Result<(), BoxError> {
                 Ok(maps) => maps,
                 Err(e) => {
                     tracing::error!(
+                        stage = "cert load",
+                        certs_dir = %reload_certs_dir.display(),
                         error = %e,
                         "cert reload failed; continuing with previous config and certificates",
                     );
@@ -1104,6 +1820,8 @@ async fn main() -> Result<(), BoxError> {
                 Ok(v) => v,
                 Err(e) => {
                     tracing::error!(
+                        stage = "cert load",
+                        certs_dir = %reload_certs_dir.display(),
                         error = %e,
                         "default-cert reload failed; continuing with previous config and certificates",
                     );
@@ -2142,5 +2860,430 @@ domains:
 "#;
         let err = Config::from_str(yaml).unwrap_err().to_string();
         assert!(err.contains("non-empty `location`"), "got: {err}");
+    }
+    // --- closed schema: a typo is a startup error ---------------------------
+
+    /// Assert the error carries the `config.yaml:<line>:<column>: ` prefix that
+    /// [`locate_parse_error`] builds from serde's position — a typo is only
+    /// cheap to fix when the message says where it is.
+    fn assert_located(err: &str) {
+        let rest = err
+            .strip_prefix("config.yaml:")
+            .unwrap_or_else(|| panic!("missing file prefix: {err}"));
+        let (position, message) = rest
+            .split_once(": ")
+            .unwrap_or_else(|| panic!("missing line:column prefix: {err}"));
+        let (line, column) = position
+            .split_once(':')
+            .unwrap_or_else(|| panic!("missing column: {err}"));
+        assert!(line.parse::<usize>().is_ok(), "line is not a number: {err}");
+        assert!(
+            column.parse::<usize>().is_ok(),
+            "column is not a number: {err}"
+        );
+        assert!(!message.is_empty(), "empty message: {err}");
+    }
+
+    #[test]
+    fn config_rejects_unknown_top_level_key() {
+        let yaml = r#"
+domains:
+  - name: example.local
+    locations:
+      - proxy_pass: "http://127.0.0.1:8080"
+defualt:
+  locations: []
+"#;
+        let err = Config::from_str(yaml).unwrap_err().to_string();
+        assert!(err.contains("unknown field `defualt`"), "got: {err}");
+        assert_located(&err);
+    }
+
+    #[test]
+    fn config_rejects_unknown_domain_key() {
+        let yaml = r#"
+domains:
+  - name: example.local
+    proxy_pas: "http://127.0.0.1:8080"
+"#;
+        let err = Config::from_str(yaml).unwrap_err().to_string();
+        assert!(err.contains("unknown field `proxy_pas`"), "got: {err}");
+        assert!(err.contains("`locations`"), "no alternatives: {err}");
+        assert_located(&err);
+    }
+
+    #[test]
+    fn config_rejects_unknown_default_key() {
+        let yaml = r#"
+domains:
+  - name: example.local
+default:
+  forward_hots: true
+"#;
+        let err = Config::from_str(yaml).unwrap_err().to_string();
+        assert!(err.contains("unknown field `forward_hots`"), "got: {err}");
+        assert_located(&err);
+    }
+
+    #[test]
+    fn config_rejects_unknown_service_key() {
+        let yaml = r#"
+domains:
+  - name: example.local
+service:
+  nameeee: service.local
+"#;
+        let err = Config::from_str(yaml).unwrap_err().to_string();
+        assert!(err.contains("unknown field `nameeee`"), "got: {err}");
+        assert!(err.contains("`reserve_default`"), "no alternatives: {err}");
+        assert_located(&err);
+    }
+
+    #[test]
+    fn config_rejects_unknown_location_key() {
+        let yaml = r#"
+domains:
+  - name: example.local
+    locations:
+      - proxy_pas: "http://127.0.0.1:8080"
+"#;
+        let err = Config::from_str(yaml).unwrap_err().to_string();
+        assert!(err.contains("unknown field `proxy_pas`"), "got: {err}");
+        assert!(err.contains("`proxy_pass`"), "no alternatives: {err}");
+        assert_located(&err);
+    }
+
+    /// `return` is an untagged enum, so an unknown key inside it rejects the
+    /// redirect variant as a whole: the message can only name the enum, but the
+    /// position still points at the offending mapping.
+    #[test]
+    fn config_rejects_unknown_return_key() {
+        let yaml = r#"
+domains:
+  - name: example.local
+    locations:
+      - return: { status: 301, locaton: "https://elsewhere/" }
+"#;
+        let err = Config::from_str(yaml).unwrap_err().to_string();
+        assert!(err.starts_with("config.yaml:"), "got: {err}");
+        assert!(err.contains("did not match any variant"), "got: {err}");
+        assert!(err.contains("Return"), "got: {err}");
+    }
+
+    // --- hostname syntax (RFC 1123) -----------------------------------------
+
+    #[test]
+    fn validate_hostname_accepts_valid_names() {
+        for name in [
+            "example.local",
+            "app.example.com",
+            "a",
+            "a-b.example.com",
+            "xn--bcher-kva.example",
+            "127.0.0.1",
+            "*.example.com",
+        ] {
+            assert!(
+                validate_hostname(name).is_ok(),
+                "should accept {name:?}: {:?}",
+                validate_hostname(name)
+            );
+        }
+    }
+
+    #[test]
+    fn validate_hostname_rejects_bad_names() {
+        let long_label = "a".repeat(MAX_LABEL_LEN + 1);
+        let long_name = vec!["a".repeat(MAX_LABEL_LEN); 4].join(".");
+        for name in [
+            "",
+            "exa mple.com",
+            "-example.com",
+            "example-.com",
+            "example..com",
+            ".example.com",
+            "example.com.",
+            "exa_mple.com",
+            "example.com:443",
+            "https://example.com",
+            "example.com/path",
+            "*",
+            "*.",
+            "app*.example.com",
+            "*.*.example.com",
+        ] {
+            assert!(validate_hostname(name).is_err(), "should reject {name:?}");
+        }
+        assert!(validate_hostname(&long_label).is_err(), "64-byte label");
+        assert!(validate_hostname(&long_name).is_err(), "255-byte name");
+    }
+
+    #[test]
+    fn config_from_str_rejects_domain_with_port() {
+        let yaml = r#"
+domains:
+  - name: "app.example.com:443"
+    locations:
+      - proxy_pass: "http://127.0.0.1:8080"
+"#;
+        let err = Config::from_str(yaml).unwrap_err().to_string();
+        assert!(err.contains("domains[0]"), "got: {err}");
+        assert!(err.contains("must not include a port"), "got: {err}");
+        assert_located(&err);
+    }
+
+    #[test]
+    fn config_from_str_rejects_domain_with_scheme() {
+        let yaml = r#"
+domains:
+  - name: "https://app.example.com"
+    locations:
+      - proxy_pass: "http://127.0.0.1:8080"
+"#;
+        let err = Config::from_str(yaml).unwrap_err().to_string();
+        assert!(err.contains("must be a bare hostname"), "got: {err}");
+    }
+
+    /// The `*.suffix` form the route lookup matches on is accepted (and
+    /// normalised like any other name); a wildcard anywhere else is not.
+    #[test]
+    fn config_from_str_accepts_wildcard_domain() {
+        let yaml = r#"
+domains:
+  - name: "*.App.Example.COM."
+    locations:
+      - proxy_pass: "http://127.0.0.1:8080"
+"#;
+        let cfg = Config::from_str(yaml).unwrap();
+        assert_eq!(cfg.domains[0].name, "*.app.example.com");
+    }
+
+    #[test]
+    fn config_from_str_rejects_bare_wildcard_domain() {
+        let yaml = r#"
+domains:
+  - name: "*"
+    locations:
+      - proxy_pass: "http://127.0.0.1:8080"
+"#;
+        let err = Config::from_str(yaml).unwrap_err().to_string();
+        assert!(err.contains("wildcard"), "got: {err}");
+    }
+
+    // --- proxy_pass authority -----------------------------------------------
+
+    #[test]
+    fn config_from_str_rejects_proxy_pass_with_userinfo() {
+        let yaml = r#"
+domains:
+  - name: example.local
+    locations:
+      - proxy_pass: "http://user:pass@127.0.0.1:8080"
+"#;
+        let err = Config::from_str(yaml).unwrap_err().to_string();
+        assert!(err.contains("userinfo"), "got: {err}");
+        assert!(err.contains("locations[0]"), "got: {err}");
+    }
+
+    #[test]
+    fn config_from_str_rejects_proxy_pass_with_non_numeric_port() {
+        let yaml = r#"
+domains:
+  - name: example.local
+    locations:
+      - proxy_pass: "http://127.0.0.1:http"
+"#;
+        let err = Config::from_str(yaml).unwrap_err().to_string();
+        assert!(err.contains("is not a number"), "got: {err}");
+    }
+
+    #[test]
+    fn config_from_str_rejects_proxy_pass_with_out_of_range_port() {
+        let yaml = r#"
+domains:
+  - name: example.local
+    locations:
+      - proxy_pass: "http://127.0.0.1:65536"
+"#;
+        let err = Config::from_str(yaml).unwrap_err().to_string();
+        assert!(err.contains("out of range"), "got: {err}");
+    }
+
+    #[test]
+    fn config_from_str_rejects_proxy_pass_with_empty_port() {
+        let yaml = r#"
+domains:
+  - name: example.local
+    locations:
+      - proxy_pass: "http://127.0.0.1:"
+"#;
+        let err = Config::from_str(yaml).unwrap_err().to_string();
+        assert!(err.contains("missing port"), "got: {err}");
+    }
+
+    #[test]
+    fn config_from_str_accepts_portless_and_ipv6_authorities() {
+        let yaml = r#"
+domains:
+  - name: example.local
+    locations:
+      - proxy_pass: "http://backend.local"
+      - path: /v6
+        proxy_pass: "https://[2001:db8::1]:8443"
+"#;
+        let cfg = Config::from_str(yaml).expect("portless and bracketed authorities are valid");
+        assert_eq!(cfg.domains[0].locations.len(), 2);
+    }
+
+    // --- service: reserve_default needs a name ------------------------------
+
+    #[test]
+    fn config_from_str_rejects_reserve_default_without_name() {
+        let yaml = r#"
+domains:
+  - name: example.local
+    locations:
+      - proxy_pass: "http://127.0.0.1:8080"
+
+service:
+  reserve_default: true
+"#;
+        let err = Config::from_str(yaml).unwrap_err().to_string();
+        assert!(err.contains("reserve_default"), "got: {err}");
+        assert!(err.contains("requires a `name`"), "got: {err}");
+    }
+
+    // --- every problem at once ----------------------------------------------
+
+    /// One run reports every problem instead of stopping at the first: the
+    /// point of `--validate` is to fix a config in one pass, not one restart
+    /// per mistake.
+    #[test]
+    fn config_from_str_reports_every_problem_at_once() {
+        let yaml = r#"
+domains:
+  - name: "bad:443"
+    locations:
+      - proxy_pass: "http://127.0.0.1:8080"
+  - name: second.local
+    locations:
+      - path: api
+        proxy_pass: "http://127.0.0.1:8080"
+"#;
+        let err = Config::from_str(yaml).unwrap_err().to_string();
+        assert!(err.contains("domains[0]"), "got: {err}");
+        assert!(err.contains("domains[1]"), "got: {err}");
+        assert!(err.contains("must not include a port"), "got: {err}");
+        assert!(err.contains("must start with '/'"), "got: {err}");
+        assert_eq!(err.matches("config.yaml: ").count(), 2, "got: {err}");
+    }
+
+    // --- --dump-config -------------------------------------------------------
+
+    #[test]
+    fn dump_config_round_trips_into_an_equal_config() {
+        let yaml = r#"
+domains:
+  - name: "App.Example.COM."
+    forward_host: true
+    forward_port: true
+    cert_path: /certs/app/fullchain.pem
+    key_path: /certs/app/privkey.pem
+    locations:
+      - path: /api/
+        proxy_pass: "https://10.0.0.5:8443/"
+      - path: /admin
+        return: 403
+      - path: /
+        return: { status: 301, location: "https://elsewhere/" }
+default:
+  locations:
+    - proxy_pass: "http://127.0.0.1:9999"
+service:
+  name: Service.Local
+  reserve_default: true
+"#;
+        let cfg = Config::from_str(yaml).unwrap();
+        let dumped = dump_effective_config(&cfg).unwrap();
+        let reparsed = Config::from_str(&dumped).expect("a dump is valid config");
+        assert_eq!(
+            effective_config(&reparsed).unwrap(),
+            effective_config(&cfg).unwrap(),
+        );
+    }
+
+    #[test]
+    fn dump_config_shows_resolved_actions_and_effective_order() {
+        let yaml = r#"
+domains:
+  - name: z.example.local
+    locations:
+      - proxy_pass: "http://127.0.0.1:8080"
+  - name: a.example.local
+    locations:
+      - path: /
+        proxy_pass: "https://10.0.0.5:8443/"
+      - path: /admin
+        return: 403
+"#;
+        let cfg = Config::from_str(yaml).unwrap();
+        let dumped = dump_effective_config(&cfg).unwrap();
+        // Domains sorted by name, so two dumps diff by config change only.
+        assert!(
+            dumped.find("- name: a.example.local").unwrap()
+                < dumped.find("- name: z.example.local").unwrap(),
+            "domains not sorted: {dumped}"
+        );
+        // Locations longest path first: the order the proxy matches in.
+        assert!(
+            dumped.find("- path: /admin").unwrap() < dumped.find("- path: /\n").unwrap(),
+            "locations not longest-first: {dumped}"
+        );
+        // The action, not the typed string: the trailing `/` was resolved away
+        // and the scheme and authority are the ones the proxy connects to.
+        assert!(
+            dumped.contains("proxy_pass: https://10.0.0.5:8443\n"),
+            "got: {dumped}"
+        );
+        // Defaults filled in.
+        assert!(dumped.contains("forward_host: false"), "got: {dumped}");
+        assert!(dumped.contains("return: 403"), "got: {dumped}");
+    }
+
+    // --- --validate report ---------------------------------------------------
+
+    /// The report describes the config even when every certificate is missing:
+    /// a missing certs dir must never hide a config problem, and the cert
+    /// failures are collected beside the config facts rather than instead of
+    /// them.
+    #[test]
+    fn validate_report_names_domains_actions_and_cert_failures() {
+        let yaml = r#"
+domains:
+  - name: app.example.local
+    locations:
+      - proxy_pass: "http://127.0.0.1:8080"
+      - path: /admin
+        return: 403
+"#;
+        let cfg = Config::from_str(yaml).unwrap();
+        let mut out = String::new();
+        let errors = render_validation(
+            &mut out,
+            &cfg,
+            Path::new("config.yaml"),
+            Path::new("/nonexistent/certs"),
+        );
+        assert!(out.contains("config OK: config.yaml"), "got: {out}");
+        assert!(out.contains("domains: 1, locations: 2"), "got: {out}");
+        assert!(out.contains("app.example.local"), "got: {out}");
+        assert!(
+            out.contains("cert: /nonexistent/certs/app.example.local/fullchain.pem"),
+            "got: {out}"
+        );
+        assert!(out.contains("proxy http://127.0.0.1:8080"), "got: {out}");
+        assert!(out.contains("return 403"), "got: {out}");
+        assert!(out.contains("FAILED"), "got: {out}");
+        assert!(!errors.is_empty(), "missing certs must be an error");
     }
 }
