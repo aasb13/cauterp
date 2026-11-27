@@ -1677,25 +1677,105 @@ const DEFAULT_CONFIG: &str = "\
 #       locations:
 #         - proxy_pass: \"http://127.0.0.1:8080\"
 #
+# --- Admission control (OPTIONAL) -----------------------------------------
+# Concurrency is counted in in-flight requests, not TCP connections; a request
+# over either cap is rejected with 503 rather than queued. `rate` is one token
+# bucket per client IP, applied before routing.
+#
+#   limits:
+#     max_connections: 5000
+#     connections_per_ip: 200
+#     rate: { rps: 100, burst: 200 }
+#
+# --- Trusted proxies (OPTIONAL) -------------------------------------------
+# Without this, the client is the TCP peer and any client-supplied
+# X-Forwarded-For is ignored. Listing a CIDR trusts the chain from a peer inside
+# it and walks it right-to-left to the first address that is not itself a
+# trusted proxy.
+#
+#   trusted_proxies: [\"127.0.0.1/32\", \"10.0.0.0/8\"]
+#
 # --- Location blocks (nginx-style) ----------------------------------------
 # Each entry under a domain's `locations` matches a URL path prefix and either
-# proxies or answers directly. `path` defaults to `/` (match every path) when
-# omitted. Longest matching prefix wins; a path that matches no location gets a
-# 404. Segment-boundary match: `/api` matches `/api` and `/api/...` but not
-# `/api-v2`. The request path is forwarded to the backend unmodified.
+# proxies, answers directly, or serves files. `path` defaults to `/` (match
+# every path) when omitted. Longest matching prefix wins; a path that matches no
+# location gets a 404. Segment-boundary match: `/api` matches `/api` and
+# `/api/...` but not `/api-v2`. The request path is forwarded unmodified.
 #
-#     - proxy_pass: \"http://127.0.0.1:8080\"   # or \"https://host:port\" for TLS
-#     - return: 404                           # answer directly, empty body
-#     - return: { status: 301, location: \"https://elsewhere/\" }   # redirect
+# Exactly one action per location:
 #
 #   domains:
 #     - name: app.example.com
 #       locations:
-#         - proxy_pass: \"http://127.0.0.1:4000\"
+#         - proxy_pass: \"http://127.0.0.1:4000\"   # or \"https://host:port\"
 #         - path: /api
 #           proxy_pass: \"http://127.0.0.1:5000\"
 #         - path: /admin
-#           return: 403
+#           return: 403                           # or a redirect / body:
+#           # return: { status: 301, location: \"https://elsewhere/\" }
+#           # return: { status: 200, body: \"ok\\n\", content_type: \"text/plain\" }
+#         - path: /static
+#           root: /srv/www/site
+#           index: [index.html]
+#           spa: false
+#           autoindex: false
+#
+# --- Upstream groups and balancing (OPTIONAL) ------------------------------
+# `weight` shares out the round-robin cycle; `strategy` is round_robin
+# (default), least_conn or ip_hash. `retries` (0..5) retries a transport
+# failure on a different member, only for an idempotent request whose body is
+# complete. `upstream_tls` applies to https:// members.
+#
+#   locations:
+#     - path: /
+#       upstreams:
+#         - proxy_pass: \"http://10.0.0.1:8080\"
+#           weight: 3
+#         - proxy_pass: \"https://10.0.0.2:8443\"
+#       strategy: round_robin
+#       retries: 1
+#       upstream_tls:
+#         verify: true
+#         trusted_ca: /etc/cauterp/ca.pem
+#         server_name: backend.internal
+#         # client_cert: /etc/cauterp/client.pem
+#         # client_key:  /etc/cauterp/client.key
+#
+# --- Access control (OPTIONAL, per location) -------------------------------
+# Every `allow` entry is consulted before every `deny` entry; the first match
+# wins and no match allows. `basic_auth.users_file` holds `user:secret` lines
+# (hex SHA-256, or `{plain}password` for testing). `max_body_bytes` answers 413
+# above the cap; `add_header` overwrites backend values.
+#
+#   locations:
+#     - path: /admin
+#       proxy_pass: \"http://127.0.0.1:9000\"
+#       allow: [\"10.0.0.0/8\"]
+#       deny: [\"all\"]
+#       basic_auth: { realm: \"admin\", users_file: /etc/cauterp/users }
+#       max_body_bytes: 1048576
+#       add_header: { X-Frame-Options: DENY }
+#       limit_req: { rps: 20, burst: 40, key: ip, status: 429 }
+#
+# --- Error pages (OPTIONAL, per domain) ------------------------------------
+# Status code -> absolute file path, for local 404s and upstream
+# 500/502/503/504.
+#
+#   domains:
+#     - name: static.example.com
+#       error_page: { \"404\": /srv/www/404.html, \"502\": /srv/www/502.html }
+#
+# --- Per-domain TLS policy (OPTIONAL) --------------------------------------
+# A `*.example.com` name matches exactly one label; an exact name wins over a
+# pattern, and the longest wildcard suffix wins among patterns.
+#
+#   domains:
+#     - name: \"*.example.com\"
+#       tls:
+#         min_version: \"1.2\"                      # or \"1.3\"
+#         alpn: [\"h2\", \"http/1.1\"]
+#         client_auth: require                    # none | request | require
+#         client_ca: /etc/cauterp/client-ca.pem
 #
 # forward_host / forward_port (optional, per domain, default false): when true,
 # send X-Forwarded-Host (the public domain) / X-Forwarded-Port (443) to the
@@ -1739,6 +1819,10 @@ const DEFAULT_CONFIG: &str = "\
 #     health_path: /health          # liveness probe, always served
 #     # cert_path: /path/to/service/fullchain.pem
 #     # key_path: /path/to/service/privkey.pem
+#
+# The one live domain below is an example: change its name to a host you
+# control, point proxy_pass at a real service, and provide its certificate
+# under <certs_dir>/<name>/{fullchain,privkey}.pem.
 
 domains:
   - name: example.local
