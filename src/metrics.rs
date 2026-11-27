@@ -243,9 +243,11 @@ fn method_index(method: &str) -> usize {
 /// Offset of `status` inside the per-domain status range, or `None` for a code
 /// outside `100..=599` (which cannot be rendered as a three-digit label).
 fn status_slot(status: u16) -> Option<usize> {
-    (STATUS_MIN..STATUS_MIN + STATUS_COUNT as u16)
-        .contains(&status)
-        .then(|| (status - STATUS_MIN) as usize)
+    if (STATUS_MIN..STATUS_MIN + STATUS_COUNT as u16).contains(&status) {
+        Some((status - STATUS_MIN) as usize)
+    } else {
+        None
+    }
 }
 
 /// Index of the status class a code belongs to.
