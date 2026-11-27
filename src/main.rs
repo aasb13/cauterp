@@ -25,6 +25,7 @@
 //! forwarding to the plain-HTTP backend, so the proxy is forward-compatible with a
 //! future HTTP/3 server layer.
 
+mod access;
 mod control;
 mod fingerprint;
 mod logging;
@@ -198,6 +199,13 @@ struct Config {
     /// route). Absent = no reserved routes; everything is proxied/fail-closed.
     #[serde(default)]
     service: Option<ServiceConfig>,
+    /// TCP peers allowed to supply the client's `X-Forwarded-For` chain
+    /// (nginx `set_real_ip_from`). Only a connection whose peer falls inside
+    /// one of these CIDRs has its chain trusted; every other request is
+    /// matched on its peer address, so an empty list (the default) keeps the
+    /// previous behaviour exactly. See [`access::real_client_ip`].
+    #[serde(default)]
+    trusted_proxies: Vec<access::CidrRange>,
 }
 
 /// Resolve a domain's (or the `default` section's) raw [`proxy::Location`]
@@ -861,6 +869,12 @@ async fn main() -> Result<(), BoxError> {
     let domain_names: HashSet<String> = build_domain_names(&config);
     let backends: HashMap<String, proxy::RouteConfig> =
         build_backend_map(&config).context("build routing config")?;
+    // The trusted-proxy list, behind an ArcSwap like the routing table so a
+    // SIGHUP reload swaps it atomically. Parsed into CIDR ranges by serde, so a
+    // bad range already failed the config load above.
+    let trusted_proxies = Arc::new(ArcSwap::from_pointee(access::TrustedProxies::new(
+        config.trusted_proxies.clone(),
+    )));
     let backends = Arc::new(ArcSwap::from_pointee(backends));
     // The optional `default` catch-all routing config (`None` = fail-closed).
     let default_route = Arc::new(ArcSwap::from_pointee(
@@ -874,6 +888,7 @@ async fn main() -> Result<(), BoxError> {
         domains = ?config.domains.iter().map(|d| &d.name).collect::<Vec<_>>(),
         default = config.default.is_some(),
         service_name = ?config.service.as_ref().and_then(|s| s.name.as_deref()),
+        trusted_proxies = config.trusted_proxies.len(),
         "loaded configuration",
     );
 
@@ -924,10 +939,12 @@ async fn main() -> Result<(), BoxError> {
     let domain_names_for_reload = domain_names.clone();
     let default_route_for_reload = default_route.clone();
     let service_for_reload = service.clone();
+    let trusted_proxies_for_reload = trusted_proxies.clone();
     let backends_for_serve = backends.clone();
     let domain_names_for_serve = domain_names.clone();
     let default_route_for_serve = default_route.clone();
     let service_for_serve = service.clone();
+    let trusted_proxies_for_serve = trusted_proxies.clone();
 
     let tls_config = tls::build_server_config(cert_store);
 
@@ -1132,11 +1149,15 @@ async fn main() -> Result<(), BoxError> {
             domain_names_for_reload.store(Arc::new(new_domain_names));
             default_route_for_reload.store(Arc::new(new_default_route));
             service_for_reload.store(Arc::new(new_config.service.clone()));
+            trusted_proxies_for_reload.store(Arc::new(access::TrustedProxies::new(
+                new_config.trusted_proxies.clone(),
+            )));
 
             tracing::info!(
                 domains = new_config.domains.len(),
                 default = new_config.default.is_some(),
                 service_name = ?new_config.service.as_ref().and_then(|s| s.name.as_deref()),
+                trusted_proxies = new_config.trusted_proxies.len(),
                 "config and certificates hot-reloaded successfully",
             );
 
@@ -1235,6 +1256,12 @@ async fn main() -> Result<(), BoxError> {
         // proxy service. The handler runs on the graceful executor so in-flight
         // tunnels complete during shutdown. See `proxy::upgrade_proxy_layer`.
         let proxy_svc = proxy::upgrade_proxy_service(exec.clone(), proxy_svc, body_limited);
+        // Publish the trusted-proxy list to the whole request path: the access
+        // rules (`allow`/`deny`) and the rate limiter both resolve the real
+        // client IP through `access::real_client_ip`, which reads this
+        // extension. Outermost on the listener so upgrade handshakes — which
+        // the tunnel re-enters the proxy with — carry it too.
+        let proxy_svc = access::TrustedProxiesService::new(proxy_svc, trusted_proxies_for_serve);
         let http_svc = HttpServer::auto(exec.clone()).service(proxy_svc);
 
         // Terminate TLS, and store the parsed ClientHello so the proxy service can
@@ -2142,5 +2169,234 @@ domains:
 "#;
         let err = Config::from_str(yaml).unwrap_err().to_string();
         assert!(err.contains("non-empty `location`"), "got: {err}");
+    }
+
+    // --- access control: trusted_proxies + per-location directives ----------
+
+    /// Write a users file for a `basic_auth` test and return its path.
+    fn users_file(tag: &str, contents: &str) -> PathBuf {
+        let path =
+            std::env::temp_dir().join(format!("cauterp-main-test-{}-{tag}", std::process::id()));
+        std::fs::write(&path, contents).expect("write users file");
+        path
+    }
+
+    fn basic_authorization(user: &str, secret: &str) -> rama::http::HeaderValue {
+        use base64::Engine as _;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{secret}"));
+        rama::http::HeaderValue::from_str(&format!("Basic {encoded}")).unwrap()
+    }
+
+    #[test]
+    fn config_from_str_parses_trusted_proxies() {
+        let yaml = r#"
+trusted_proxies: ["127.0.0.1/32", "::1/128", "10.0.0.0/8"]
+domains:
+  - name: example.local
+    locations:
+      - proxy_pass: "http://127.0.0.1:8080"
+"#;
+        let cfg = Config::from_str(yaml).unwrap();
+        assert_eq!(cfg.trusted_proxies.len(), 3);
+        let trusted = access::TrustedProxies::new(cfg.trusted_proxies.clone());
+        assert!(trusted.contains("127.0.0.1".parse().unwrap()));
+        assert!(trusted.contains("::1".parse().unwrap()));
+        assert!(trusted.contains("10.9.9.9".parse().unwrap()));
+        assert!(!trusted.contains("192.168.1.1".parse().unwrap()));
+    }
+
+    #[test]
+    fn config_from_str_trusted_proxies_default_to_empty() {
+        let yaml = r#"
+domains:
+  - name: example.local
+    locations:
+      - proxy_pass: "http://127.0.0.1:8080"
+"#;
+        let cfg = Config::from_str(yaml).unwrap();
+        assert!(cfg.trusted_proxies.is_empty());
+    }
+
+    #[test]
+    fn config_from_str_rejects_a_bad_trusted_proxy_cidr() {
+        let yaml = r#"
+trusted_proxies: ["127.0.0.1/32", "10.0.0.0/99"]
+domains:
+  - name: example.local
+    locations:
+      - proxy_pass: "http://127.0.0.1:8080"
+"#;
+        let err = Config::from_str(yaml).unwrap_err().to_string();
+        assert!(err.contains("longer than a 32-bit address"), "got: {err}");
+
+        let yaml = r#"
+trusted_proxies: ["not-a-cidr"]
+domains:
+  - name: example.local
+    locations:
+      - proxy_pass: "http://127.0.0.1:8080"
+"#;
+        let err = Config::from_str(yaml).unwrap_err().to_string();
+        assert!(err.contains("is not a CIDR range"), "got: {err}");
+    }
+
+    #[test]
+    fn config_from_str_parses_every_location_access_directive() {
+        let users = users_file("every-directive", "admin:{plain}s3cret\n");
+        let yaml = format!(
+            r#"
+domains:
+  - name: app.example.com
+    locations:
+      - path: /admin
+        proxy_pass: "http://127.0.0.1:9000"
+        allow: ["10.0.0.0/8", "192.168.1.0/24"]
+        deny: ["all"]
+        basic_auth:
+          realm: "admin"
+          users_file: {users:?}
+        max_body_bytes: 1048576
+        add_header:
+          X-Frame-Options: DENY
+"#,
+            users = users.display().to_string(),
+        );
+        let cfg = Config::from_str(&yaml).unwrap();
+        let _ = std::fs::remove_file(&users);
+        let loc = &cfg.domains[0].locations[0];
+        assert_eq!(loc.max_body_bytes, Some(1_048_576));
+        assert!(loc.basic_auth.is_some());
+        assert_eq!(loc.basic_auth.as_ref().unwrap().realm, "admin");
+        assert_eq!(
+            loc.add_header
+                .as_ref()
+                .unwrap()
+                .get("X-Frame-Options")
+                .map(String::as_str),
+            Some("DENY")
+        );
+
+        let rc = build_route_config(
+            &cfg.domains[0].locations,
+            cfg.domains[0].forward_host,
+            cfg.domains[0].forward_port,
+            &cfg.domains[0].name,
+        )
+        .expect("route config");
+        let access = rc.locations[0].access.as_ref().expect("access control");
+
+        // The matching LAN source passes the IP rules, the credentials are
+        // required, and the header is applied to the response.
+        let mut headers = rama::http::HeaderMap::new();
+        headers.insert(
+            rama::http::header::AUTHORIZATION,
+            basic_authorization("admin", "s3cret"),
+        );
+        assert_eq!(
+            access.evaluate(&headers, Some("10.1.2.3".parse().unwrap())),
+            Ok(())
+        );
+        let empty = rama::http::HeaderMap::new();
+        assert_eq!(
+            access.evaluate(&empty, Some("10.1.2.3".parse().unwrap())),
+            Err(access::Denial::Unauthorized)
+        );
+        assert_eq!(
+            access.evaluate(&headers, Some("8.8.8.8".parse().unwrap())),
+            Err(access::Denial::Forbidden)
+        );
+        let resp = access.denial_response(access::Denial::Forbidden);
+        assert_eq!(resp.headers().get("x-frame-options").unwrap(), "DENY");
+    }
+
+    #[test]
+    fn config_from_str_rejects_a_bad_allow_cidr() {
+        let yaml = r#"
+domains:
+  - name: example.local
+    locations:
+      - path: /admin
+        proxy_pass: "http://127.0.0.1:9000"
+        allow: ["10.0.0.0/8", "nonsense"]
+"#;
+        let err = Config::from_str(yaml).unwrap_err().to_string();
+        assert!(err.contains("is not a CIDR range"), "got: {err}");
+    }
+
+    #[test]
+    fn config_from_str_rejects_an_unreadable_users_file() {
+        let yaml = r#"
+domains:
+  - name: example.local
+    locations:
+      - path: /admin
+        proxy_pass: "http://127.0.0.1:9000"
+        basic_auth:
+          realm: "admin"
+          users_file: "/nonexistent/cauterp/users"
+"#;
+        let err = Config::from_str(yaml).unwrap_err().to_string();
+        assert!(err.contains("users_file"), "got: {err}");
+        assert!(err.contains("/nonexistent/cauterp/users"), "got: {err}");
+    }
+
+    /// SIGHUP re-runs `Config::from_str`, which re-reads the users file: a
+    /// changed file is picked up without a restart, because nothing is cached
+    /// between loads.
+    #[test]
+    fn config_from_str_rereads_the_users_file_on_every_load() {
+        let users = users_file("reread", "alice:{plain}one\n");
+        let yaml = format!(
+            r#"
+domains:
+  - name: example.local
+    locations:
+      - path: /admin
+        proxy_pass: "http://127.0.0.1:9000"
+        basic_auth:
+          realm: "admin"
+          users_file: {users:?}
+"#,
+            users = users.display().to_string(),
+        );
+
+        let first = Config::from_str(&yaml).unwrap();
+        let first = build_route_config(
+            &first.domains[0].locations,
+            false,
+            false,
+            &first.domains[0].name,
+        )
+        .unwrap();
+        let first_access = first.locations[0].access.as_ref().unwrap();
+        let mut headers = rama::http::HeaderMap::new();
+        headers.insert(
+            rama::http::header::AUTHORIZATION,
+            basic_authorization("alice", "one"),
+        );
+        assert_eq!(first_access.evaluate(&headers, None), Ok(()));
+
+        std::fs::write(&users, "bob:{plain}two\n").unwrap();
+        let second = Config::from_str(&yaml).unwrap();
+        let _ = std::fs::remove_file(&users);
+        let second = build_route_config(
+            &second.domains[0].locations,
+            false,
+            false,
+            &second.domains[0].name,
+        )
+        .unwrap();
+        let second_access = second.locations[0].access.as_ref().unwrap();
+        assert_eq!(
+            second_access.evaluate(&headers, None),
+            Err(access::Denial::Unauthorized),
+            "the old user is gone after the reload"
+        );
+        let mut bob = rama::http::HeaderMap::new();
+        bob.insert(
+            rama::http::header::AUTHORIZATION,
+            basic_authorization("bob", "two"),
+        );
+        assert_eq!(second_access.evaluate(&bob, None), Ok(()));
     }
 }
