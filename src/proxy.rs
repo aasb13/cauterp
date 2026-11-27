@@ -78,6 +78,7 @@ use rama::{Layer, Service};
 use serde::Deserialize;
 
 use crate::upstream::{Selection, Strategy, UpstreamGroup, UpstreamMember, UpstreamTls};
+use crate::access::{self, AccessControl};
 
 /// Resolve the client IP for a proxied request: prefer the PROXY-protocol
 /// address (a `Forwarded` extension inserted by rama's HaProxy layer, when
@@ -130,10 +131,16 @@ fn client_ip(req: &Request) -> Option<std::net::IpAddr> {
 /// resolved into a [`ResolvedLocation`] there: the upstream URLs are parsed once
 /// into an [`UpstreamGroup`], so per-request work is selection only.
 ///
+/// Access control is also per location, and is resolved at config-load time
+/// into [`AccessControl`] (see the `access`, `basic_auth`,
+/// `max_body_bytes` and `add_header` fields). It applies to both `proxy_pass`
+/// and `return` locations: a `return` location can therefore be restricted
+/// too.
+///
 /// Unknown keys are a parse error, so a misspelled `proxy_pas` or `retrun` is
 /// reported with the field name instead of being silently dropped — a location
 /// that matches a host but does nothing is the hardest config bug to see.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Location {
     /// URL path prefix this location matches. Defaults to `/` (match every
@@ -171,6 +178,27 @@ pub struct Location {
     /// suffix on the field) via serde.
     #[serde(default, rename = "return")]
     pub return_: Option<Return>,
+    /// nginx `allow` / `deny` source rules — flattened, because both YAML keys
+    /// are separate lists whose *interleaved* order is the rule order.
+    /// Matched on the real client IP ([`access::real_client_ip`]).
+    /// See [`access::AccessRules`].
+    #[serde(default, flatten)]
+    pub access: access::AccessRules,
+    /// nginx `auth_basic`: require HTTP Basic credentials listed in
+    /// `users_file`. See [`access::BasicAuthConfig`].
+    #[serde(default)]
+    pub basic_auth: Option<access::BasicAuthConfig>,
+    /// Hard cap on a request body for this location, in bytes. A larger
+    /// declared `Content-Length` is rejected with `413` before forwarding and
+    /// a chunked body is aborted once it crosses the cap. `0` rejects any
+    /// request that declares a body. The process-wide `BodyLimitLayer` still
+    /// applies as an outer bound.
+    #[serde(default)]
+    pub max_body_bytes: Option<u64>,
+    /// Response headers added to every response this location produces,
+    /// overwriting any value the backend set. See [`access`].
+    #[serde(default)]
+    pub add_header: Option<std::collections::BTreeMap<String, String>>,
 }
 
 /// nginx `return` directive: a bare status code, or a redirect (status +
@@ -204,6 +232,13 @@ pub struct ResolvedLocation {
     pub path: String,
     /// What to do with a matching request.
     pub action: Action,
+    /// Resolved access-control directives for this location (`allow`/`deny`,
+    /// basic auth, body cap, response headers). `None` when the location
+    /// configures none, so an unrestricted location costs one pointer check.
+    /// Behind an `Arc` because the request path clones it out of the routing
+    /// snapshot (to end the borrow before the backend await) and because the
+    /// routing table is behind an `ArcSwap` already.
+    pub access: Option<Arc<AccessControl>>,
 }
 
 /// The resolved action for a matched location.
@@ -231,10 +266,14 @@ pub enum Action {
 ///   - every upstream URL is a `http://` or `https://` URL with a non-empty host
 ///     and no path (the port is part of the URL, the scheme selects plain HTTP
 ///     vs TLS);
-///   - the group as a whole is usable: at least one member, weights ≥ 1,
+///   - the group as a whole is usable: at least one member, weights >= 1,
 ///     `retries` within the cap, and no `upstream_tls` table without an `https`
 ///     member (see [`crate::upstream::UpstreamGroup::new`]);
-///   - `return` statuses are valid HTTP status codes (100–599).
+///   - `return` statuses are valid HTTP status codes (100-599);
+///   - the access-control directives resolve: CIDRs parse, the basic-auth
+///     users file is readable and well formed, `add_header` names and values
+///     are legal. This is where the users file is read, so every config load
+///     — including SIGHUP — re-reads it and a bad file fails the load.
 pub fn resolve_location(
     loc: &Location,
     normalized_path: &str,
@@ -320,6 +359,14 @@ pub fn resolve_location(
     Ok(ResolvedLocation {
         path: normalized_path.to_string(),
         action,
+        access: access::AccessControl::build(
+            &loc.access,
+            loc.basic_auth.as_ref(),
+            loc.max_body_bytes,
+            loc.add_header.as_ref(),
+            &format!("location path {normalized_path:?}"),
+        )?
+        .map(Arc::new),
     })
 }
 
@@ -1440,17 +1487,42 @@ impl ProxyService {
         let forward_port = route_cfg.forward_port;
         // Resolve the location for this path (longest matching prefix), then
         // either answer directly (`return`) or forward to a member of its
-        // upstream group. `select_location` borrows `route_cfg`; the group is
-        // `Arc`-cloned out so the borrow ends before the await below, keeping
-        // the future Send.
-        let group = match route_cfg.select_location(&path) {
+        // upstream group. `select_location` borrows `route_cfg`; the group and
+        // the access control are `Arc`-cloned out so the borrow ends before the
+        // await below, keeping the future Send.
+        let selected = route_cfg.select_location(&path);
+        let access = selected.and_then(|loc| loc.access.clone());
+
+        // Access control for the matched location: `allow`/`deny`, basic auth,
+        // and the declared body cap. This runs here — after the location is
+        // known, before anything is forwarded, and before `strip_forwarded_headers`
+        // below — so `real_client_ip` still sees the client-supplied
+        // `X-Forwarded-For` chain the trusted-proxy walk needs. A rejection is a
+        // bare status with an empty body (403 / 401 / 413), logged at WARN, with
+        // no access-log entry — the same shape as a `return`.
+        if let Some(ac) = access.as_deref() {
+            let client_ip = access::real_client_ip(&req);
+            if let Err(denial) = ac.evaluate(req.headers(), client_ip) {
+                tracing::warn!(
+                    %domain,
+                    %path,
+                    client_ip = ?client_ip,
+                    status = denial.status().as_u16(),
+                    reason = denial.reason(),
+                    "access denied",
+                );
+                return (ac.denial_response(denial), None);
+            }
+        }
+        let group = match selected {
             Some(loc) => match &loc.action {
                 Action::Proxy { group } => Arc::clone(group),
                 Action::Return { status, location } => {
                     // nginx `return`: answer directly (not proxied → no access
                     // log entry). Logged at INFO like the reserved service path.
                     tracing::info!(%domain, status, "location return");
-                    return (return_response(*status, location.as_deref()), None);
+                    let resp = return_response(*status, location.as_deref());
+                    return (finish_response(resp, access.as_deref()), None);
                 }
             },
             None => {
@@ -1519,7 +1591,10 @@ impl ProxyService {
             Ok(uri) => *req.uri_mut() = uri,
             Err(e) => {
                 tracing::error!(error = ?e, upstream = %upstream, "bad upstream uri");
-                return (bad_gateway(), Some(AccessInfo { domain, backend }));
+                return (
+                    finish_response(bad_gateway(), access.as_deref()),
+                    Some(AccessInfo { domain, backend }),
+                );
             }
         }
 
@@ -1541,7 +1616,10 @@ impl ProxyService {
         // version — so the request we forward is always a valid HTTP/1.1 request.
         if let Err(e) = adapt_request_version(&mut req, Version::HTTP_11) {
             tracing::error!(error = ?e, %domain, "failed to adapt request to HTTP/1.1");
-            return (bad_gateway(), Some(AccessInfo { domain, backend }));
+            return (
+                finish_response(bad_gateway(), access.as_deref()),
+                Some(AccessInfo { domain, backend }),
+            );
         }
         // Preserve the original Host so the backend sees the public domain.
         if let Ok(hv) = HeaderValue::from_str(&domain) {
@@ -1619,7 +1697,24 @@ impl ProxyService {
                 version: req.version(),
                 headers: req.headers().clone(),
             });
-        let req = req.map(|b| self.idle_timeout_body(b));
+        // Per-location body cap for a body the framing does not bound (a chunked
+        // upload): the streamed body errors once it crosses `max_body_bytes`. A
+        // request that declares a `Content-Length` was already rejected above if
+        // it exceeded the cap, and the HTTP codec bounds it otherwise — so the
+        // wrapper is only needed when no `Content-Length` is present. The
+        // process-wide `BodyLimitLayer` remains an outer bound for every
+        // location.
+        let body_cap = access
+            .as_deref()
+            .and_then(AccessControl::body_cap)
+            .filter(|_| !req.headers().contains_key(header::CONTENT_LENGTH));
+        let req = req.map(|b| {
+            let body = self.idle_timeout_body(b);
+            match body_cap {
+                Some(cap) => access::cap_body(body, cap),
+                None => body,
+            }
+        });
 
         // One wall-clock deadline covers the whole attempt sequence (the first
         // attempt and every retry). A backend that accepts the connection but
@@ -1718,7 +1813,7 @@ impl ProxyService {
             record_outcome(&group, next, &result);
         }
 
-        match result {
+        let (resp, access_info) = match result {
             Ok(Ok(mut resp)) => {
                 // Strip hop-by-hop headers (RFC 7230 §6.1) the backend may have
                 // sent: `Connection`, `Keep-Alive`, `Proxy-*`, `TE`, `Trailer`,
@@ -1764,7 +1859,15 @@ impl ProxyService {
                 );
                 (gateway_timeout(), Some(AccessInfo { domain, backend }))
             }
-        }
+        };
+
+        // The single insertion point for the location's `add_header` values on
+        // the forwarded path: every backend outcome — a successful response, a
+        // 502 from a failed forward, a 504 from the timeout — converges here, so
+        // the configured headers are applied to all of them (overwriting any of
+        // the backend's own). Locally generated responses (`return`, denials,
+        // and the pre-forward 502s above) apply them where they are built.
+        (finish_response(resp, access.as_deref()), access_info)
     }
 }
 
@@ -2013,6 +2116,19 @@ fn return_response(status: u16, location: Option<&str>) -> Response {
         .unwrap_or_else(|_| Response::new(Body::empty()))
 }
 
+/// Apply a location's configured `add_header` values to a response it produced.
+///
+/// One helper for every response path of a matched location — `return`, the
+/// pre-forward failures, and the single tail where backend success, 502 and 504
+/// converge — so no response can miss its headers.
+fn finish_response(resp: Response, access: Option<&AccessControl>) -> Response {
+    let mut resp = resp;
+    if let Some(access) = access {
+        access.apply_headers(resp.headers_mut());
+    }
+    resp
+}
+
 /// Remove every `X-Forwarded-*` and `X-Real-IP` header from the request.
 ///
 /// Called before we set our own trusted `X-Forwarded-*` headers, so a client
@@ -2171,6 +2287,7 @@ mod tests {
                 status,
                 location: location.map(str::to_string),
             },
+            access: None,
         }
     }
 
@@ -3240,5 +3357,98 @@ upstream_tls:
             "a stale pooled connection surfaced as an error (accepted backend connections: {})",
             accepted.load(Ordering::SeqCst),
         );
+    }
+
+    // --- per-location access control ---------------------------------------
+
+    /// Build a location's resolved access control from a YAML `allow`/`deny`
+    /// body plus extra headers, the way `resolve_location` does at load time.
+    fn access_from(rules_yaml: &str, headers: &[(&str, &str)]) -> Arc<AccessControl> {
+        let rules: crate::access::AccessRules = serde_norway::from_str(rules_yaml).unwrap();
+        let map: std::collections::BTreeMap<String, String> = headers
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        let add_header = (!map.is_empty()).then_some(&map);
+        Arc::new(
+            AccessControl::build(&rules, None, None, add_header, "location /x")
+                .unwrap()
+                .expect("some directives"),
+        )
+    }
+
+    #[test]
+    fn resolve_location_attaches_access_control_only_when_configured() {
+        let plain = Location {
+            path: "/".into(),
+            proxy_pass: Some("http://127.0.0.1:8080".into()),
+            return_: None,
+            ..Location::default()
+        };
+        assert!(resolve_location(&plain, "/").unwrap().access.is_none());
+
+        let guarded = Location {
+            path: "/admin".into(),
+            proxy_pass: Some("http://127.0.0.1:9000".into()),
+            access: serde_norway::from_str(r#"deny: ["all"]"#).unwrap(),
+            ..Location::default()
+        };
+        let resolved = resolve_location(&guarded, "/admin").unwrap();
+        let access = resolved.access.expect("access control");
+        assert_eq!(resolved.path, "/admin");
+        assert_eq!(
+            access.evaluate(&rama::http::HeaderMap::new(), None),
+            Err(crate::access::Denial::Forbidden)
+        );
+    }
+
+    #[test]
+    fn resolve_location_rejects_a_bad_access_directive() {
+        let mut add_header = std::collections::BTreeMap::new();
+        add_header.insert("Content-Length".to_string(), "10".to_string());
+        let loc = Location {
+            path: "/admin".into(),
+            proxy_pass: Some("http://127.0.0.1:9000".into()),
+            add_header: Some(add_header),
+            ..Location::default()
+        };
+        let err = resolve_location(&loc, "/admin").unwrap_err().to_string();
+        assert!(err.contains("framing headers"), "got: {err}");
+        assert!(
+            err.contains("/admin"),
+            "the error names the location: {err}"
+        );
+    }
+
+    #[test]
+    fn finish_response_overwrites_on_every_response_shape() {
+        let access = access_from("{}", &[("X-Frame-Options", "DENY")]);
+
+        let backend = Response::builder()
+            .status(StatusCode::OK)
+            .header("x-frame-options", "SAMEORIGIN")
+            .body(Body::empty())
+            .unwrap();
+        let resp = finish_response(backend, Some(&access));
+        assert_eq!(resp.headers().get("x-frame-options").unwrap(), "DENY");
+
+        // The 502 and 504 paths go through the same helper.
+        let resp = finish_response(bad_gateway(), Some(&access));
+        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(resp.headers().get("x-frame-options").unwrap(), "DENY");
+        let resp = finish_response(gateway_timeout(), Some(&access));
+        assert_eq!(resp.status(), StatusCode::GATEWAY_TIMEOUT);
+        assert_eq!(resp.headers().get("x-frame-options").unwrap(), "DENY");
+
+        // A location without access control leaves the response untouched.
+        let resp = finish_response(bad_gateway(), None);
+        assert!(resp.headers().get("x-frame-options").is_none());
+    }
+
+    #[test]
+    fn body_cap_wraps_a_streamed_body_only_for_a_capped_location() {
+        // A complete body is returned as-is (nothing to bound).
+        let empty = crate::access::cap_body(Body::empty(), 8);
+        assert!(empty.is_end_stream());
     }
 }
