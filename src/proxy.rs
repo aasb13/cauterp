@@ -61,6 +61,7 @@ use rama::net::forwarded::Forwarded;
 use rama::net::stream::SocketInfo;
 use rama::rt::Executor;
 use rama::service::BoxService;
+use rama::tls::ProtocolVersion;
 use rama::tls::SecureTransport;
 use rama::tls::client::{NegotiatedTlsParameters, TlsClientConfig};
 use rama::tls::fingerprint::{Ja3, Ja4};
@@ -87,6 +88,15 @@ fn client_ip(req: &Request) -> Option<std::net::IpAddr> {
                 .get_ref::<SocketInfo>()
                 .map(|s| s.peer_addr().ip_addr)
         })
+}
+
+/// The request id assigned in [`Service::serve`], or `"-"` for a request that
+/// never passed through it (an upgrade handshake, which the responder forwards
+/// to the backend directly).
+fn request_id_of(req: &Request) -> &str {
+    req.extensions()
+        .get_ref::<logging::RequestId>()
+        .map_or("-", logging::RequestId::as_str)
 }
 
 // -----------------------------------------------------------------------
@@ -410,8 +420,7 @@ struct AccessLogContext {
 /// `TLSv1.3`. rama's own `Display` appends the wire value (`TLSv1_3 (0x0304)`),
 /// which no log tool understands; anything that is not a TLS stream version
 /// (SSLv3, DTLS, unknown) is reported as `other` rather than guessed.
-fn tls_version_label(version: rama::tls::ProtocolVersion) -> &'static str {
-    use rama::tls::ProtocolVersion;
+fn tls_version_label(version: ProtocolVersion) -> &'static str {
     match version {
         ProtocolVersion::TLSv1_3 => "TLSv1.3",
         ProtocolVersion::TLSv1_2 => "TLSv1.2",
@@ -1043,6 +1052,10 @@ impl Service<Request> for ProxyService {
         if let Ok(hv) = HeaderValue::from_str(&request_id) {
             req.headers_mut().insert(request_id_header.clone(), hv);
         }
+        // Also on the request extensions, where the rejection WARNs further in
+        // find it: those paths return before an access line exists.
+        req.extensions()
+            .insert(logging::RequestId::new(request_id.clone()));
 
         // Run the proxy logic. `serve_inner` returns access metadata only for
         // requests that were actually proxied (reached a backend, incl. 502);
@@ -1211,7 +1224,12 @@ impl ProxyService {
                 // Both present but disagree: malformed (RFC 7230 §5.4 for h1
                 // absolute-form, RFC 9113 for h2 :authority vs Host). Reject
                 // rather than guess — a divergence here is a smuggling signal.
-                tracing::warn!(uri_host = %u, header_host = %h, "authority/host mismatch -> 444");
+                tracing::warn!(
+                    request_id = %request_id_of(&req),
+                    uri_host = %u,
+                    header_host = %h,
+                    "authority/host mismatch -> 444",
+                );
                 return (close_444(), None);
             }
             (Some(u), None) => Some(u),
@@ -1261,12 +1279,22 @@ impl ProxyService {
                 } else if default.is_some() {
                     s.to_string()
                 } else {
-                    tracing::warn!(sni = ?sni, host = ?host, "domain not configured -> 444");
+                    tracing::warn!(
+                        request_id = %request_id_of(&req),
+                        sni = ?sni,
+                        host = ?host,
+                        "domain not configured -> 444",
+                    );
                     return (close_444(), None);
                 }
             }
             (Some(_), Some(_)) => {
-                tracing::warn!(sni = ?sni, host = ?host, "host/sni mismatch -> 444");
+                tracing::warn!(
+                    request_id = %request_id_of(&req),
+                    sni = ?sni,
+                    host = ?host,
+                    "host/sni mismatch -> 444",
+                );
                 return (close_444(), None);
             }
             (Some(s), None) | (None, Some(s)) => {
@@ -1280,12 +1308,20 @@ impl ProxyService {
                 } else if default.is_some() {
                     s.to_string()
                 } else {
-                    tracing::warn!(sni = ?sni, host = ?host, "domain not configured -> 444");
+                    tracing::warn!(
+                        request_id = %request_id_of(&req),
+                        sni = ?sni,
+                        host = ?host,
+                        "domain not configured -> 444",
+                    );
                     return (close_444(), None);
                 }
             }
             (None, None) => {
-                tracing::warn!("no SNI and no request authority -> 444");
+                tracing::warn!(
+                    request_id = %request_id_of(&req),
+                    "no SNI and no request authority -> 444",
+                );
                 return (close_444(), None);
             }
         };
@@ -1344,7 +1380,11 @@ impl ProxyService {
                 Some(rc) => rc,
                 // Defensive only: never panic.
                 None => {
-                    tracing::warn!(%domain, "domain missing from backend map and no default route -> 444");
+                    tracing::warn!(
+                        request_id = %request_id_of(&req),
+                        %domain,
+                        "domain missing from backend map and no default route -> 444",
+                    );
                     return (close_444(), None);
                 }
             },
@@ -1390,7 +1430,12 @@ impl ProxyService {
         match upstream.parse() {
             Ok(uri) => *req.uri_mut() = uri,
             Err(e) => {
-                tracing::error!(error = ?e, upstream = %upstream, "bad upstream uri");
+                tracing::error!(
+                    request_id = %request_id_of(&req),
+                    error = ?e,
+                    upstream = %upstream,
+                    "bad upstream uri",
+                );
                 return (
                     bad_gateway(),
                     Some(AccessInfo {
@@ -1422,7 +1467,12 @@ impl ProxyService {
         // present, and strips connection-specific headers that are invalid on the wire
         // version — so the request we forward is always a valid HTTP/1.1 request.
         if let Err(e) = adapt_request_version(&mut req, Version::HTTP_11) {
-            tracing::error!(error = ?e, %domain, "failed to adapt request to HTTP/1.1");
+            tracing::error!(
+                request_id = %request_id_of(&req),
+                error = ?e,
+                %domain,
+                "failed to adapt request to HTTP/1.1",
+            );
             return (
                 bad_gateway(),
                 Some(AccessInfo {
@@ -1605,7 +1655,13 @@ impl ProxyService {
                 )
             }
             Ok(Err(e)) => {
-                tracing::error!(error = ?e, %domain, %backend, "backend request failed");
+                tracing::error!(
+                    request_id = %request_id_of(&req),
+                    error = ?e,
+                    %domain,
+                    %backend,
+                    "backend request failed",
+                );
                 (
                     bad_gateway(),
                     Some(AccessInfo {
@@ -1620,6 +1676,7 @@ impl ProxyService {
             }
             Err(_elapsed) => {
                 tracing::error!(
+                    request_id = %request_id_of(&req),
                     %domain,
                     %backend,
                     timeout_secs = self.backend_timeout.as_secs(),

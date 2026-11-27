@@ -62,6 +62,25 @@ pub const REQUEST_ID_HEADER: &str = "x-request-id";
 /// Default retention window for archived (`.gz`) log files, in days.
 pub const DEFAULT_LOG_RETAIN_DAYS: u32 = 14;
 
+/// The request id assigned to an in-flight request, stored on the request
+/// extensions by the proxy so every log line emitted while serving it — the
+/// rejection WARNs included, which never reach the access log — can name the
+/// same id.
+#[derive(Debug, Clone)]
+pub struct RequestId(String);
+
+impl RequestId {
+    pub fn new(id: String) -> Self {
+        Self(id)
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl rama::extensions::Extension for RequestId {}
+
 /// Shape of one access-log line, selected by `--log-format` / `LOG_FORMAT`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 #[value(rename_all = "lower")]
