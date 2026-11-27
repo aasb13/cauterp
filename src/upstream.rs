@@ -924,7 +924,7 @@ mod tests {
         );
         assert!(half_mtls.is_err());
 
-        // A resume-SNI that is not a hostname is rejected at load.
+        // A server_name that is not a hostname is rejected at load.
         let bad_server_name = UpstreamGroup::new(
             vec![UpstreamMember::new(true, "a:443".into(), 1)],
             Strategy::RoundRobin,
