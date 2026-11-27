@@ -18,7 +18,7 @@ rama = { version = "0.3", features = ["rustls", "aws-lc", "http-full", "haproxy"
 
 # Async runtime. rama is built on tokio; we need the multi-thread runtime plus
 # signal handling for graceful shutdown on SIGTERM/SIGINT.
-# `fs` is for `static` locations reading files off disk; `io-util` provides
+# `fs` is for `root` locations reading files off disk; `io-util` provides
 # `ReadBuf`/`AsyncSeekExt`, which the 64 KiB file body needs.
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "net", "fs", "io-util"] }
 
@@ -66,7 +66,7 @@ pin-project-lite = "0.2"
 # Already a transitive dependency (via rama), so this pulls nothing new.
 mime_guess = "2.0"
 
-# Percent-decoding of request paths for `static` locations. Already a transitive
+# Percent-decoding of request paths for `root` locations. Already a transitive
 # dependency (via rama), so this pulls nothing new.
 percent-encoding = "2.3"
 
