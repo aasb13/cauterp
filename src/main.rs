@@ -2262,7 +2262,6 @@ domains:
             users = users.display().to_string(),
         );
         let cfg = Config::from_str(&yaml).unwrap();
-        let _ = std::fs::remove_file(&users);
         let loc = &cfg.domains[0].locations[0];
         assert_eq!(loc.max_body_bytes, Some(1_048_576));
         assert!(loc.basic_auth.is_some());
@@ -2307,6 +2306,7 @@ domains:
         );
         let resp = access.denial_response(access::Denial::Forbidden);
         assert_eq!(resp.headers().get("x-frame-options").unwrap(), "DENY");
+        let _ = std::fs::remove_file(&users);
     }
 
     #[test]
@@ -2378,7 +2378,6 @@ domains:
 
         std::fs::write(&users, "bob:{plain}two\n").unwrap();
         let second = Config::from_str(&yaml).unwrap();
-        let _ = std::fs::remove_file(&users);
         let second = build_route_config(
             &second.domains[0].locations,
             false,
@@ -2398,5 +2397,6 @@ domains:
             basic_authorization("bob", "two"),
         );
         assert_eq!(second_access.evaluate(&bob, None), Ok(()));
+        let _ = std::fs::remove_file(&users);
     }
 }
