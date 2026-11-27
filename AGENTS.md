@@ -67,14 +67,22 @@ cargo build --release                    # release (LTO, single codegen unit, st
 cargo test                               # all unit tests (in src/main.rs and src/proxy.rs)
 cargo test -- --test-threads=1           # if any test has ordering sensitivity
 cargo fmt --all -- --check               # formatting check (edition pinned in .rustfmt.toml)
-cargo clippy --all-targets               # lints (no CI config present, but keep it clean)
+cargo clippy --all-targets               # lints (CI runs -D warnings, so keep it clean)
 
 cargo run --release                      # run with defaults (needs root/CAP_NET_BIND_SERVICE for :443/:80)
 cargo run --release -- --validate        # validate config + certs, then exit (exit 0 = ok)
 ```
 
-There is **no CI config** in the repo (no `.github/`, no Makefile). `--validate`
-is the intended pre-deploy gate.
+The `Makefile` wraps these (`make build`, `release`, `check`, `smoke`,
+`validate`, `install`, `docker`, `clean`), and every target passes `--locked` so
+a build never rewrites `Cargo.lock`. `make check` is fmt + clippy + tests + the
+`--dump-config` round trip; `make smoke` builds the release profile and runs
+`scripts/smoke-test.sh` against a real listener.
+
+CI lives in `.github/workflows/ci.yml` and runs those two targets: `check` on
+every push and pull request, `smoke` as a second job (release build + end-to-end
+test). There is no other CI and no test harness beyond `cargo test`. `--validate`
+remains the pre-deploy gate.
 
 ### Local run without root
 
@@ -229,10 +237,15 @@ grace small; a restart with no long download in flight drains in milliseconds.
 
 ## Deployment notes
 
-- **systemd**: `scripts/install-systemd.sh` (idempotent, run as root from repo
-  root) builds, installs the binary to `/usr/local/bin/cauterp`, creates a
-  `cauterp` system user, seeds `/etc/cauterp/`, and installs the unit. It does
-  **not** enable/start the service. The unit uses
+- **systemd**: `scripts/install-systemd.sh` (idempotent, run as root) builds
+  with `--locked` as the invoking user, installs the binary to
+  `/usr/local/bin/cauterp` via an atomic rename (safe while the service runs),
+  creates a `cauterp` system user, seeds `/etc/cauterp/`, installs the unit, and
+  validates the installed config (`--dump-config`, plus `--validate` as the
+  service user when certs exist). It does **not** enable/start the service
+  unless `--start` is passed; `--no-build`, `--no-validate` and
+  `--uninstall [--purge]` cover the rest. Non-default paths are written to a
+  `cauterp.service.d` drop-in rather than into the unit. The unit uses
   `AmbientCapabilities=CAP_NET_BIND_SERVICE` (no `setcap` on the binary), runs
   as `User=cauterp`, and hardens with `ProtectSystem=strict` etc. It sets
   `RuntimeDirectory=cauterp` so `/run/cauterp/control.sock` is bindable —
@@ -285,7 +298,8 @@ not style preferences: each one exists because its absence cost real work once.
 - **Never verify while the main checkout holds uncommitted first-party edits** —
   that is the same freshness hazard from the other side.
 
-The verification set, run once on integrated `master`, in the main checkout:
+The verification set, run once on integrated `master`, in the main checkout
+(`make check` runs the same three cargo commands):
 
 ```sh
 cargo fmt --all -- --check

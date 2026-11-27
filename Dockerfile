@@ -33,12 +33,14 @@ WORKDIR /app
 # Cache dependencies separately from the source: build against a dummy main
 # first so dependency compilation is reused across source-only changes. The
 # cache mounts (BuildKit) persist the cargo registry and the build target
-# across `docker build` invocations for faster rebuilds.
+# across `docker build` invocations for faster rebuilds. `--locked` keeps the
+# image on the committed dependency set: a build must never quietly resolve a
+# newer crate than Cargo.lock pins.
 COPY Cargo.toml Cargo.lock ./
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/app/target,sharing=locked \
     mkdir src && echo 'fn main() {}' > src/main.rs \
-    && cargo build --release \
+    && cargo build --release --locked \
     && rm -rf src
 
 # Real source + final build. The binary is copied OUT of the cache-mounted
@@ -47,7 +49,8 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
 COPY src ./src
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/app/target,sharing=locked \
-    touch src/main.rs && cargo build --release \
+    touch src/main.rs && cargo build --release --locked \
+    && /app/target/release/cauterp --version \
     && cp /app/target/release/cauterp /cauterp
 
 # ─── Runtime ─────────────────────────────────────────────────────────────────
@@ -70,6 +73,11 @@ RUN apt-get update \
     && install -d -o cauterp -g cauterp -m 0750 /etc/cauterp /etc/cauterp/certs /var/log/cauterp /run/cauterp
 
 COPY --from=builder /cauterp /usr/local/bin/cauterp
+
+# Fail the build, not the first `docker run`, if the binary cannot execute on
+# this base image (a glibc or dynamic-linker mismatch between builder and
+# runtime is the classic way a multi-stage Rust image dies at start-up).
+RUN cauterp --version
 
 # Default to unprivileged ports inside the container so the daemon can run as
 # non-root WITHOUT CAP_NET_BIND_SERVICE. Override via env (docker-compose.yml

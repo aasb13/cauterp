@@ -35,3 +35,8 @@
 /LICENSE-APACHE
 /LICENSE-MIT
 /.rustfmt.toml
+# Documentation and CI metadata: never needed to build or run the image.
+/docs/
+/AGENTS.md
+/.github/
+/effective*.yaml
