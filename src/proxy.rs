@@ -128,6 +128,13 @@ pub struct Location {
     /// `return` (a Rust keyword, hence the `_` suffix on the field) via serde.
     #[serde(default, rename = "return")]
     pub return_: Option<Return>,
+    /// Optional request rate limit (nginx's `limit_req`) applied after the
+    /// location matches: a token bucket refilled at `rps` with a `burst` depth,
+    /// counted per `key` (`ip`, `domain`, or `location`), rejecting with
+    /// `status` (429, or 503). Validated at config-load time into
+    /// [`ResolvedLocation::limit`]. See `docs/rate-limiting.md`.
+    #[serde(default)]
+    pub limit_req: Option<crate::ratelimit::LimitReq>,
 }
 
 /// nginx `return` directive: a bare status code, or a redirect (status +
@@ -156,6 +163,9 @@ pub struct ResolvedLocation {
     pub path: String,
     /// What to do with a matching request.
     pub action: Action,
+    /// The location's `limit_req`, validated at config-load time (`None` = no
+    /// rate limit on this location).
+    pub limit: Option<crate::ratelimit::RequestLimit>,
 }
 
 /// The resolved action for a matched location.
@@ -179,7 +189,9 @@ pub enum Action {
 ///   - `proxy_pass` is a `http://` or `https://` URL with a non-empty host
 ///     (the `host:port` authority — the port is part of the URL, the scheme
 ///     selects plain HTTP vs TLS);
-///   - `return` statuses are valid HTTP status codes (100–599).
+///   - `return` statuses are valid HTTP status codes (100–599);
+///   - `limit_req`, when present, has a positive rate, a burst of at least one
+///     request, and a supported rejection status (429 or 503).
 pub fn resolve_location(
     loc: &Location,
     normalized_path: &str,
@@ -249,9 +261,17 @@ pub fn resolve_location(
             return Err("location: must set either `proxy_pass` or `return`".into());
         }
     };
+    // Validate the location's rate limit at load time rather than at request
+    // time: a config naming an unsupported status or a zero rate must fail
+    // loudly (including under `--validate`), not silently not limit.
+    let limit = match &loc.limit_req {
+        Some(req) => Some(req.resolve(&format!("location {normalized_path:?}"))?),
+        None => None,
+    };
     Ok(ResolvedLocation {
         path: normalized_path.to_string(),
         action,
+        limit,
     })
 }
 
@@ -318,6 +338,12 @@ pub type DefaultRouteMap = Arc<ArcSwap<Option<RouteConfig>>>;
 /// same zero-downtime hot-reload reason. `None` = no reserved routes (everything
 /// is proxied / fail-closed).
 pub type ServiceMap = Arc<ArcSwap<Option<crate::ServiceConfig>>>;
+
+/// The live admission state (concurrency caps + rate buckets), behind
+/// [`ArcSwap`] for the same reason as [`BackendMap`]: SIGHUP rebuilds it from
+/// the new config and swaps it atomically. A reload therefore resets every
+/// counter — see `docs/rate-limiting.md`.
+pub type LimitMap = Arc<ArcSwap<crate::ratelimit::Limiter>>;
 
 /// Metadata for a proxied request, returned by `serve_inner` so the access log
 /// can record the resolved domain and the backend that was actually used.
@@ -863,6 +889,10 @@ pub struct ProxyService {
     /// Protects against slowloris on the request side and a slow/stuck
     /// backend on the response side. See [`Self::idle_timeout_body`].
     body_idle_timeout: Duration,
+    /// Admission control: the process-wide and per-IP concurrency caps plus the
+    /// per-IP and per-location rate buckets. `ArcSwap`-backed so a SIGHUP
+    /// reload rebuilds it (resetting every counter) with the routing table.
+    limits: LimitMap,
 }
 
 impl ProxyService {
@@ -873,6 +903,7 @@ impl ProxyService {
         client: BackendClient,
         backend_timeout: Duration,
         body_idle_timeout: Duration,
+        limits: LimitMap,
     ) -> Self {
         Self {
             backends,
@@ -881,6 +912,7 @@ impl ProxyService {
             client,
             backend_timeout,
             body_idle_timeout,
+            limits,
         }
     }
 
@@ -998,6 +1030,26 @@ impl ProxyService {
         req: Request,
         client: &BackendClient,
     ) -> (Response, Option<AccessInfo>) {
+        // Admission control runs before anything else — before the SNI/authority
+        // comparison, before routing, before this request produces a single log
+        // line about itself — so a flood is stopped at the cheapest point: one
+        // semaphore try and, at most, one bucket lookup. Rejections carry the
+        // configured status (`Retry-After: 1`, empty body), return no
+        // `AccessInfo` so they never reach the access log (like the other early
+        // exits), and log one WARN from the limiter, which knows the bucket key
+        // and the limit.
+        //
+        // The guard holds the concurrency permits for as long as this function
+        // runs, and drops them on every exit path (444, routing rejection,
+        // backend error). It is deliberately not extended into streaming of the
+        // response body: that path belongs to `serve`, and a streaming response
+        // is bounded by `body_idle_timeout` instead.
+        let limits = self.limits.load();
+        let _admission = match limits.admit(client_ip(&req), Instant::now()) {
+            Ok(admission) => admission,
+            Err(rejection) => return (rejection, None),
+        };
+
         // SNI as negotiated by the TLS handshake. The acceptor stored the parsed
         // ClientHello into `SecureTransport` (see `with_store_client_hello` in
         // main.rs), which rama propagates onto the request's extensions.
@@ -1173,12 +1225,16 @@ impl ProxyService {
         // longest-matching path-prefix route, or its default backend. For a
         // host that matched no configured domain, the `default` catch-all's
         // routing config is used (with the same path-prefix semantics).
-        let route_cfg = match backends.get(&domain) {
-            Some(rc) => rc,
+        // `owner` names the config block the matched location belongs to (the
+        // configured domain, or the catch-all) — a `limit_req`'s buckets are
+        // namespaced by it, so two domains with the same path prefix never share
+        // a bucket, while the catch-all's locations do share theirs.
+        let (route_cfg, owner) = match backends.get(&domain) {
+            Some(rc) => (rc, domain.as_str()),
             None => match default.as_ref() {
                 // A `default` existed for the unmatched domain (guaranteed by
                 // the resolution match above); use it to preserve path-routing.
-                Some(rc) => rc,
+                Some(rc) => (rc, "<default>"),
                 // Defensive only: never panic.
                 None => {
                     tracing::warn!(%domain, "domain missing from backend map and no default route -> 444");
@@ -1195,20 +1251,27 @@ impl ProxyService {
         // backend. `select_location` borrows `route_cfg`; we extract owned
         // values (the action) so the borrow ends before the await below,
         // keeping the future Send.
-        let (https, backend) = match route_cfg.select_location(&path) {
-            Some(loc) => match &loc.action {
-                Action::Proxy { https, authority } => (*https, authority.clone()),
-                Action::Return { status, location } => {
-                    // nginx `return`: answer directly (not proxied → no access
-                    // log entry). Logged at INFO like the reserved service path.
-                    tracing::info!(%domain, status, "location return");
-                    return (return_response(*status, location.as_deref()), None);
-                }
-            },
-            None => {
-                // No location matched within this domain — nginx answers 404.
-                tracing::info!(%domain, %path, "no location matched -> 404");
-                return (return_response(404, None), None);
+        let Some(loc) = route_cfg.select_location(&path) else {
+            // No location matched within this domain — nginx answers 404.
+            tracing::info!(%domain, %path, "no location matched -> 404");
+            return (return_response(404, None), None);
+        };
+        // The location's own rate limit (`limit_req`), which can only be checked
+        // once the location is known. Same rejection shape as admission: the
+        // configured status, and no access-log entry.
+        if let Some(limit) = &loc.limit
+            && limits.check_request_at(limit, owner, &domain, &loc.path, peer_ip, Instant::now())
+                == crate::ratelimit::Decision::Reject
+        {
+            return (limit.rejection(), None);
+        }
+        let (https, backend) = match &loc.action {
+            Action::Proxy { https, authority } => (*https, authority.clone()),
+            Action::Return { status, location } => {
+                // nginx `return`: answer directly (not proxied → no access
+                // log entry). Logged at INFO like the reserved service path.
+                tracing::info!(%domain, status, "location return");
+                return (return_response(*status, location.as_deref()), None);
             }
         };
 
@@ -1656,6 +1719,7 @@ mod tests {
         ResolvedLocation {
             path: path.to_string(),
             action: Action::Proxy { https, authority },
+            limit: None,
         }
     }
 
@@ -1667,12 +1731,21 @@ mod tests {
                 status,
                 location: location.map(str::to_string),
             },
+            limit: None,
         }
     }
 
     /// Build a `RouteConfig` from `(path, proxy_pass)` pairs with forwarding
     /// off. Pairs must already be longest-first (the loader sorts; tests pass
     /// them sorted).
+    /// An admission state with no limits configured, for tests that only care
+    /// about routing/forwarding.
+    fn no_limits() -> LimitMap {
+        Arc::new(ArcSwap::from_pointee(crate::ratelimit::Limiter::new(
+            &crate::ratelimit::Limits::default(),
+        )))
+    }
+
     fn rc_proxy(pairs: &[(&str, &str)]) -> RouteConfig {
         RouteConfig {
             locations: pairs.iter().map(|(p, u)| loc_proxy(p, u)).collect(),
@@ -1953,6 +2026,7 @@ mod tests {
             path: "/".into(),
             proxy_pass: Some("http://127.0.0.1:8080".into()),
             return_: None,
+            limit_req: None,
         };
         let r = resolve_location(&http, "/").unwrap();
         match r.action {
@@ -1967,6 +2041,7 @@ mod tests {
             path: "/".into(),
             proxy_pass: Some("https://10.0.0.5:8443".into()),
             return_: None,
+            limit_req: None,
         };
         let r = resolve_location(&https, "/").unwrap();
         match r.action {
@@ -1984,6 +2059,7 @@ mod tests {
             path: "/x".into(),
             proxy_pass: None,
             return_: Some(Return::Status(404)),
+            limit_req: None,
         };
         let r = resolve_location(&s, "/x").unwrap();
         match r.action {
@@ -2001,6 +2077,7 @@ mod tests {
                 status: 301,
                 location: "https://new.example.com/".into(),
             }),
+            limit_req: None,
         };
         let r = resolve_location(&redir, "/old").unwrap();
         match r.action {
@@ -2018,6 +2095,7 @@ mod tests {
             path: "/".into(),
             proxy_pass: Some("http://h:1".into()),
             return_: Some(Return::Status(204)),
+            limit_req: None,
         };
         assert!(resolve_location(&both, "/").is_err());
 
@@ -2025,6 +2103,7 @@ mod tests {
             path: "/".into(),
             proxy_pass: None,
             return_: None,
+            limit_req: None,
         };
         assert!(resolve_location(&neither, "/").is_err());
     }
@@ -2035,6 +2114,7 @@ mod tests {
             path: "/".into(),
             proxy_pass: Some("ftp://h:1".into()),
             return_: None,
+            limit_req: None,
         };
         assert!(resolve_location(&ftp, "/").is_err());
 
@@ -2042,6 +2122,7 @@ mod tests {
             path: "/".into(),
             proxy_pass: Some("http://".into()),
             return_: None,
+            limit_req: None,
         };
         assert!(resolve_location(&no_host, "/").is_err());
     }
@@ -2052,6 +2133,7 @@ mod tests {
             path: "/".into(),
             proxy_pass: None,
             return_: Some(Return::Status(99)),
+            limit_req: None,
         };
         assert!(resolve_location(&bad, "/").is_err());
     }
@@ -2399,6 +2481,7 @@ mod tests {
             build_backend_client(exec.clone()).expect("backend client"),
             Duration::from_secs(5),
             Duration::from_secs(60),
+            no_limits(),
         );
         let svc = upgrade_proxy_service(exec.clone(), proxy_svc.clone(), proxy_svc);
         let listener = TcpListener::bind_address("127.0.0.1:0", exec.clone())
@@ -2499,6 +2582,7 @@ mod tests {
             build_backend_client(exec.clone()).expect("backend client"),
             Duration::from_secs(5),
             Duration::from_secs(60),
+            no_limits(),
         );
         let svc = upgrade_proxy_service(exec.clone(), proxy_svc.clone(), proxy_svc);
         let listener = TcpListener::bind_address("127.0.0.1:0", exec.clone())
@@ -2596,6 +2680,7 @@ mod tests {
             build_backend_client(exec.clone()).expect("backend client"),
             Duration::from_secs(5),
             Duration::from_secs(60),
+            no_limits(),
         );
         let listener = TcpListener::bind_address("127.0.0.1:0", exec.clone())
             .await
