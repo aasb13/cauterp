@@ -109,7 +109,12 @@ fn client_ip(req: &Request) -> Option<std::net::IpAddr> {
 /// (leading `/`, no trailing `/` except the root `/`) and the location is
 /// resolved into a [`ResolvedLocation`] there (the `proxy_pass` URL is parsed
 /// once into an [`Action::Proxy`]).
+///
+/// Unknown keys are a parse error, so a misspelled `proxy_pas` or `retrun` is
+/// reported with the field name instead of being silently dropped — a location
+/// that matches a host but does nothing is the hardest config bug to see.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Location {
     /// URL path prefix this location matches. Defaults to `/` (match every
     /// path) when omitted. Normalized at config-load time.
@@ -132,8 +137,13 @@ pub struct Location {
 
 /// nginx `return` directive: a bare status code, or a redirect (status +
 /// `Location`).
+///
+/// Untagged, so the shape is chosen by matching: an unknown key makes the
+/// redirect variant fail to match as well, which rejects the config but can
+/// only be reported as "data did not match any variant of untagged enum
+/// Return" — the position still points at the offending mapping.
 #[derive(Debug, Clone, Deserialize)]
-#[serde(untagged)]
+#[serde(untagged, deny_unknown_fields)]
 pub enum Return {
     /// `return: 404` — respond with this status and an empty body.
     Status(u16),
