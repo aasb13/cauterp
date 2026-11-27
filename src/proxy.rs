@@ -1085,18 +1085,27 @@ impl ProxyService {
             None => (None, false),
         };
 
-        let domain = match (sni.as_deref(), host.as_deref()) {
+        // `domain` is the request's own host value (what the backend must see
+        // in `Host` and the access log records); `route_key` is the routing
+        // table's key for it, which differs when a wildcard pattern serves the
+        // host. Both come from this one resolution so they cannot disagree.
+        let (domain, route_key) = match (sni.as_deref(), host.as_deref()) {
             (Some(s), Some(h)) if s == h => {
                 // Reserved service domain: answered by the proxy itself.
                 if service_domain.as_deref() == Some(s) {
                     return self.serve_reserved(&req, s);
                 }
-                if backends.contains_key(s) {
-                    s.to_string()
+                // Exact name first, then the wildcard pattern with the longest
+                // suffix — the same precedence the TLS layer used to pick the
+                // certificate, so a wildcard host routes to the pattern's
+                // locations instead of falling through to 444. The resolved key
+                // (the configured pattern) is what indexes the routing table.
+                if let Some(matched) = crate::lookup_domain(&backends, s) {
+                    (s.to_string(), Some(matched.to_string()))
                 } else if reserve_default {
                     return self.serve_reserved(&req, s);
                 } else if default.is_some() {
-                    s.to_string()
+                    (s.to_string(), None)
                 } else {
                     tracing::warn!(sni = ?sni, host = ?host, "domain not configured -> 444");
                     return (close_444(), None);
@@ -1110,12 +1119,17 @@ impl ProxyService {
                 if service_domain.as_deref() == Some(s) {
                     return self.serve_reserved(&req, s);
                 }
-                if backends.contains_key(s) {
-                    s.to_string()
+                // Exact name first, then the wildcard pattern with the longest
+                // suffix — the same precedence the TLS layer used to pick the
+                // certificate, so a wildcard host routes to the pattern's
+                // locations instead of falling through to 444. The resolved key
+                // (the configured pattern) is what indexes the routing table.
+                if let Some(matched) = crate::lookup_domain(&backends, s) {
+                    (s.to_string(), Some(matched.to_string()))
                 } else if reserve_default {
                     return self.serve_reserved(&req, s);
                 } else if default.is_some() {
-                    s.to_string()
+                    (s.to_string(), None)
                 } else {
                     tracing::warn!(sni = ?sni, host = ?host, "domain not configured -> 444");
                     return (close_444(), None);
@@ -1173,7 +1187,7 @@ impl ProxyService {
         // longest-matching path-prefix route, or its default backend. For a
         // host that matched no configured domain, the `default` catch-all's
         // routing config is used (with the same path-prefix semantics).
-        let route_cfg = match backends.get(&domain) {
+        let route_cfg = match route_key.as_deref().and_then(|key| backends.get(key)) {
             Some(rc) => rc,
             None => match default.as_ref() {
                 // A `default` existed for the unmatched domain (guaranteed by
