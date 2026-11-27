@@ -967,7 +967,7 @@ mod tests {
         let mtime = UNIX_EPOCH + Duration::from_secs(1_700_000_000) + Duration::from_millis(500);
         let date = http_date(mtime).unwrap();
         assert_eq!(date, "Tue, 14 Nov 2023 22:13:20 GMT");
-        let req = request(Method::GET, "/", &[("if-modified-since", &date)]);
+        let req = request(Method::GET, "/", &[("if-modified-since", date.as_str())]);
         assert!(is_not_modified(
             &req,
             &etag_for(5, Some(mtime)),
