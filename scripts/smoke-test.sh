@@ -3,13 +3,16 @@
 # End-to-end smoke test against a real listener: three throwaway hosts
 # (app.test, static.test, service.test) on 127.0.0.1:8443 in front of two
 # python3 backends, asserting routing, access control, rate limiting, static
-# files, the reserved domain, Host/SNI disagreement and one SIGHUP reload.
+# files, the plain-HTTP redirect, the reserved domain, Host/SNI disagreement
+# and one SIGHUP reload.
 # Needs bash, curl, openssl and python3, plus an already-built binary (this
 # never builds): target/release/cauterp, target/debug/cauterp or CAUTERP_BIN.
 set -euo pipefail
 
-HTTPS_PORT=8443
-HTTP_PORT=8080
+# Fixed by default to match the README's local-run example; override both to
+# run a second copy beside a live instance.
+HTTPS_PORT="${CAUTERP_SMOKE_HTTPS_PORT:-8443}"
+HTTP_PORT="${CAUTERP_SMOKE_HTTP_PORT:-8080}"
 
 fail() { printf 'FAIL %s: %s\n' "$1" "$2" >&2; exit 1; }
 ok() { printf 'ok %s\n' "$1"; }
@@ -138,6 +141,16 @@ dump_log() { printf -- '--- cauterp log ---\n' >&2; cat "$WORK/cauterp.log" >&2;
 
 wait_until "$V/health" 200 || { dump_log; fail proxy "never answered $V/health"; }
 ok "proxy listening"
+
+# The :80 listener exists only to redirect, and it is plain HTTP, so the check
+# needs a Host header rather than SNI. The target is https://<host><path> with
+# the port dropped (443 is implicit), which is the behaviour clients rely on.
+redirect="$(curl -sS --max-time 5 -o /dev/null -w '%{http_code} %{redirect_url}' \
+  -H 'Host: app.test' "http://127.0.0.1:$HTTP_PORT/hello?x=1")" \
+  || fail redirect "curl failed for the plain-HTTP listener"
+[ "$redirect" = "301 https://app.test/hello?x=1" ] \
+  || fail redirect "expected '301 https://app.test/hello?x=1', got '$redirect'"
+ok "plain HTTP redirects to HTTPS"
 
 assert_body "passthrough returns the backend body" "backend-one" "$A/"
 assert_body "second backend serves its own body" "backend-two" "$A/two"

@@ -407,13 +407,26 @@ Applies to the HTTPS listener only. The resolved address is what `X-Real-IP`,
 
 ## Deployment
 
-**systemd.** `sudo ./scripts/install-systemd.sh` builds and installs the binary,
-creates the `cauterp` user, seeds `/etc/cauterp/`, and installs the unit; it does
-not enable or start it. The unit runs unprivileged with
-`AmbientCapabilities=CAP_NET_BIND_SERVICE`, `ProtectSystem=strict`, a
-`RuntimeDirectory` for the control socket, and `LimitNOFILE=65536`. The service
-user needs read access to the cert and key files; for Certbot's `live/` and
-`archive/` directories use an ACL:
+**systemd.** `sudo ./scripts/install-systemd.sh` builds the release binary from
+the checkout it lives in (`cargo build --release --locked`), installs it, creates
+the `cauterp` user, seeds `/etc/cauterp/`, and installs the unit. It does not
+enable or start the service unless you pass `--start`; `--enable` only enables it
+at boot. The binary is replaced by an atomic rename, so re-running the installer
+works while the service is up — the running process keeps the old binary until it
+is restarted. Before finishing, the installer runs `--dump-config`, and when the
+certs directory has content it runs the full `--validate` **as the cauterp user**:
+that is the only way to catch the usual deployment mistake, a certificate the
+service user cannot read. `--no-build` installs an existing binary, `--no-validate`
+skips the preflight, and `--uninstall [--purge]` removes the service again.
+
+Non-default paths (`CAUTERP_BIN_DST`, `CAUTERP_CONFIG_DIR`, `CAUTERP_CERTS_DIR`,
+`CAUTERP_LOG_DIR`) are written into a `cauterp.service.d` drop-in, so the unit
+actually reads them; the shipped `cauterp.service` is never edited.
+
+The unit runs unprivileged with `AmbientCapabilities=CAP_NET_BIND_SERVICE`,
+`ProtectSystem=strict`, a `RuntimeDirectory` for the control socket, and
+`LimitNOFILE=65536`. The service user needs read access to the cert and key
+files; for Certbot's `live/` and `archive/` directories use an ACL:
 `setfacl -R -m u:cauterp:rX /etc/letsencrypt/live /etc/letsencrypt/archive`.
 
 **Docker.** The multi-stage `Dockerfile` builds a release binary and runs it as
@@ -445,19 +458,24 @@ The schema is reflected in four places and must change together: the config
 structs (in `src/main.rs` and the feature modules), `DEFAULT_CONFIG` in
 `src/main.rs`, the committed `config.yaml`, and this README.
 
-Verification (there is no CI; this set is the verdict):
+The `Makefile` is the single entry point; everything passes `--locked`, so a
+build never rewrites `Cargo.lock`.
 
-```sh
-cargo fmt --all -- --check
-cargo clippy --all-targets -- -D warnings
-cargo test
-cargo run --release -- --validate --config config.yaml --certs-dir certs
-```
+| Target | What it does |
+| --- | --- |
+| `make check` | `cargo fmt --check`, clippy with warnings denied, unit tests, and the `--dump-config` round trip. This is exactly what CI's `check` job runs. |
+| `make release` | The release profile (LTO, one codegen unit, stripped) — the artifact the installer and the image ship. |
+| `make smoke` | Builds the release binary and runs `scripts/smoke-test.sh`: real TLS, real backends, a real SIGHUP reload. |
+| `make validate` | The pre-deploy gate: `cargo run --release -- --validate --config config.yaml --certs-dir certs`. Needs generated certificates. |
+| `make install` | Runs `scripts/install-systemd.sh` (needs root). |
+| `make docker` | Builds the container image. |
 
-`--validate` needs generated certificates; the last command builds and runs
-the check. In a shared development checkout, build in the main checkout rather
-than a worktree: cargo keys its artifact cache by package path, and a second
-`target/` is both large and a way to measure the wrong tree.
+CI (`.github/workflows/ci.yml`) runs `make check` on every push and pull
+request, and `make smoke` as a second job, so the release profile is compiled
+and the end-to-end path is exercised before a merge. In a shared development
+checkout, build in the main checkout rather than a worktree: cargo keys its
+artifact cache by package path, and a second `target/` is both large and a way
+to measure the wrong tree.
 
 ## Trying the security properties
 

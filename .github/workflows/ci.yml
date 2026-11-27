@@ -1,15 +1,28 @@
 name: CI
 
-# The whole verdict on a tree: formatting, lints, unit tests, and a round trip
-# of the config layer through `--dump-config`. No release build and no Docker;
-# `scripts/smoke-test.sh` is the person-run check against a real listener.
+# The whole verdict on a tree. `make check` is formatting, lints, unit tests and
+# the `--dump-config` round trip; `make smoke` builds the release profile (the
+# artifact the installers and the Dockerfile ship) and runs
+# `scripts/smoke-test.sh` against a real listener: real TLS, real backends, a
+# real SIGHUP reload.
 on:
   push:
     branches: [master]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
+
+concurrency:
+  # A newer push to the same ref supersedes the run it replaces. Pull requests
+  # cancel their own earlier runs (the group is the PR's merge ref), while a
+  # push to master is allowed to finish.
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
 
 jobs:
   check:
@@ -29,23 +42,31 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Check formatting
-        run: cargo fmt --all -- --check
+      - name: Check (formatting, lints, tests, config round trip)
+        run: make check
 
-      - name: Lint
-        run: cargo clippy --all-targets -- -D warnings
+  smoke:
+    name: release build and end-to-end smoke test
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
 
-      - name: Test
-        run: cargo test
+      - name: Install build dependencies
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends build-essential cmake perl pkg-config
 
-      # `--dump-config` only parses, validates and normalises the file, so it
-      # reads no certificates (src/main.rs: inspect_config -> Config::load ->
-      # dump_effective_config). Feeding the dump back in has to succeed and
-      # produce the same normalised document.
-      - name: Effective config round trip
-        run: |
-          set -euo pipefail
-          cargo run --quiet -- --dump-config --config config.yaml --certs-dir /nonexistent > effective.yaml
-          test -s effective.yaml
-          cargo run --quiet -- --dump-config --config effective.yaml --certs-dir /nonexistent > effective-2.yaml
-          diff -u effective.yaml effective-2.yaml
+      - name: Install Rust stable
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+
+      # A separate cache key: the release artifacts (LTO, one codegen unit) are
+      # large, and sharing the entry with the check job would evict its debug
+      # ones on every run.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release
+
+      # `make smoke` depends on `make release`, so this both proves the profile
+      # that ships compiles and exercises the binary it produces. The smoke
+      # script supplies its own certificates, config and backends.
+      - name: Release build and smoke test
+        run: make smoke
