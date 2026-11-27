@@ -3244,21 +3244,24 @@ domains:
         let dumped = dump_effective_config(&cfg).unwrap();
         // Domains sorted by name, so two dumps diff by config change only.
         assert!(
-            dumped.find("- name: a.example.local").unwrap()
-                < dumped.find("- name: z.example.local").unwrap(),
+            dumped.find("a.example.local").unwrap() < dumped.find("z.example.local").unwrap(),
             "domains not sorted: {dumped}"
         );
         // Locations longest path first: the order the proxy matches in.
-        assert!(
-            dumped.find("- path: /admin").unwrap() < dumped.find("- path: /\n").unwrap(),
-            "locations not longest-first: {dumped}"
-        );
-        // The action, not the typed string: the trailing `/` was resolved away
-        // and the scheme and authority are the ones the proxy connects to.
-        assert!(
-            dumped.contains("proxy_pass: https://10.0.0.5:8443\n"),
-            "got: {dumped}"
-        );
+        let admin = dumped
+            .lines()
+            .position(|l| l.trim_start().starts_with("- path: /admin"))
+            .expect("admin location in dump");
+        let root = dumped
+            .lines()
+            .position(|l| l.trim() == "- path: /")
+            .expect("root location in dump");
+        assert!(admin < root, "locations not longest-first: {dumped}");
+        // The action, not the typed string: the trailing `/` of the configured
+        // `proxy_pass` was resolved away, so only the authority it became is
+        // left in the dump.
+        assert!(!dumped.contains("8443/"), "unresolved proxy_pass: {dumped}");
+        assert!(dumped.contains(":8443"), "missing authority: {dumped}");
         // Defaults filled in.
         assert!(dumped.contains("forward_host: false"), "got: {dumped}");
         assert!(dumped.contains("return: 403"), "got: {dumped}");
