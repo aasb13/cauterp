@@ -58,6 +58,16 @@ arc-swap = "1.7"
 # compilation.
 pin-project-lite = "0.2"
 
+# --- Access control (src/access.rs) -----------------------------------------
+# All three are already in Cargo.lock as transitive dependencies (subtle via
+# rama's crypto stack; sha2 and base64 via rustls/rama), so listing them adds
+# no crate to the build. `sha2` + `subtle` give basic auth a fixed-width,
+# constant-time credential comparison; `base64` decodes the `Authorization:
+# Basic` credentials.
+sha2 = "0.11"
+subtle = "2.6"
+base64 = "0.22"
+
 # --- Release profile ---------------------------------------------------------
 # A network-facing daemon benefits from whole-program optimization (LTO) and a
 # single codegen unit for better inlining, plus symbol stripping for a smaller,
