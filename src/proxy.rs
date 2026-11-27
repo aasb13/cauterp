@@ -250,12 +250,12 @@ pub fn resolve_location(
     ];
     let set = actions.iter().filter(|set| **set).count();
     if set != 1 {
-        return Err(if set == 0 {
-            "location: must set one of `proxy_pass`, `return`, or `root`".to_string()
+        let message = if set == 0 {
+            "location: must set one of `proxy_pass`, `return`, or `root`"
         } else {
-            "location: set only one of `proxy_pass`, `return`, or `root`".to_string()
-        }
-        .into());
+            "location: set only one of `proxy_pass`, `return`, or `root`"
+        };
+        return Err(message.into());
     }
     if loc.root.is_none() && (loc.index.is_some() || loc.spa || loc.autoindex) {
         return Err(
