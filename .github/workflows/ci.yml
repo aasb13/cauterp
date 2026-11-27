@@ -1,0 +1,51 @@
+name: CI
+
+# The whole verdict on a tree: formatting, lints, unit tests, and a round trip
+# of the config layer through `--dump-config`. No release build and no Docker;
+# `scripts/smoke-test.sh` is the person-run check against a real listener.
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: fmt, clippy, test, config round trip
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      # rama's aws-lc-rs provider vendors and compiles aws-lc from C: the
+      # Dockerfile builder stage installs the same packages.
+      - name: Install build dependencies
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends build-essential cmake perl pkg-config
+
+      - name: Install Rust stable with clippy and rustfmt
+        run: rustup toolchain install stable --profile minimal --component clippy --component rustfmt && rustup default stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Lint
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Test
+        run: cargo test
+
+      # `--dump-config` only parses, validates and normalises the file, so it
+      # reads no certificates (src/main.rs: inspect_config -> Config::load ->
+      # dump_effective_config). Feeding the dump back in has to succeed and
+      # produce the same normalised document.
+      - name: Effective config round trip
+        run: |
+          set -euo pipefail
+          cargo run --quiet -- --dump-config --config config.yaml --certs-dir /nonexistent > effective.yaml
+          test -s effective.yaml
+          cargo run --quiet -- --dump-config --config effective.yaml --certs-dir /nonexistent > effective-2.yaml
+          diff -u effective.yaml effective-2.yaml
