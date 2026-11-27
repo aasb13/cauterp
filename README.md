@@ -1,746 +1,467 @@
 # cauterp
 
 An SNI-aware, **fail-closed** TLS-terminating reverse proxy built on the
-[`rama`](https://ramaproxy.org/) framework, intended to eventually replace
-nginx for a specific deployment.
+[`rama`](https://ramaproxy.org/) framework (Rust, edition 2024). It replaces
+nginx on a public IP: it owns :443 and :80, picks a certificate from the SNI,
+and forwards the decrypted request to a backend.
 
-The defining property: a bot that connects to our IP on port 443 — without
-SNI, or with an SNI we don't serve — gets **no certificate and no domain
-name** back, ever. By default there is no default/fallback certificate. (This
-is the default, fail-closed security model; you can opt into a catch-all host
-with a `default` section in `config.yaml` — see below.) It also computes and
-logs JA3/JA4 TLS fingerprints for every connection, including the rejected
-ones, so probing traffic is visible.
+Its defining property is that it never invents an identity. A connection with
+no SNI, or with an SNI that matches no configured domain, has its handshake
+**aborted with no certificate presented and no domain leaked back** — there is
+no fallback certificate unless you explicitly opt into one with a `default`
+section. Every ClientHello is also fingerprinted (JA3, JA4, PeetPrint) and
+logged, including the ones that are rejected, so scanning traffic is visible;
+accepted HTTP/2 requests additionally get an Akamai h2 fingerprint line.
 
-## What this first pass implements
+Where it deliberately differs from nginx:
 
-### Security properties — DONE
+- **Fail-closed TLS.** No catch-all cert by default, and an SNI/`Host`
+  disagreement answers `444` even on the catch-all. This is the invariant the
+  rest of the design is built around, not a configuration default.
+- **Fingerprints and per-request facts are first-class.** JA3/JA4/PeetPrint,
+  request ids, upstream timings, retries and the negotiated TLS version are on
+  the access line without a log-format plugin.
+- **Reload is all-or-nothing.** `SIGHUP` parses the whole config and loads
+  every certificate; if any of it fails, nothing is swapped and the old config
+  and certs keep serving.
 
-| # | Property | Status | Where |
-|---|----------|--------|-------|
-| 1 | Listens on `0.0.0.0:443` (TLS) and `0.0.0.0:80` (HTTP→https redirect) | ✅ done | `src/main.rs` |
-| 2 | TLS terminated with rama's rustls integration; per-domain certs from `certs/<domain>/{fullchain,privkey}.pem` | ✅ done | `src/tls.rs` (`CertStore::load`) |
-| 3 | **Fail-closed SNI**: no SNI, or SNI with no matching cert on disk, ⇒ handshake aborts (no cert presented, no default). *Opt-in catch-all: a `default` config section instead serves a default cert + backend for unmatched SNI.* | ✅ done | `src/tls.rs` (`CertStore::get_config`) |
-| 4 | Reverse-proxies decrypted HTTP to the per-domain location's backend from `config.yaml` | ✅ done | `src/proxy.rs` (`ProxyService`) |
-| 6 | JA3 + JA4 computed and logged (`tracing`) for every TLS ClientHello — **including rejected ones** — with resolved domain + source IP | ✅ done | `src/fingerprint.rs`, wired in `src/main.rs` |
+It is not a drop-in nginx replacement yet: there is no HTTP/3, response
+caching, response compression or ACME. The full list is under
+[What it does not do](#what-it-does-not-do).
 
-### Security properties — APPROXIMATED / TODO
+## Run it in five commands
 
-| # | Property | Status | Detail |
-|---|----------|--------|--------|
-| 5 | Host/SNI mismatch (or unknown Host) ⇒ close with no body, no error page (nginx `return 444`) | ⚠️ approximated | We respond with HTTP status `444`, `Connection: close`, and an **empty body** (no error page, nothing identifying). This is an *HTTP-layer* approximation: nginx's 444 writes nothing at all — not even a status line — and tears the TCP connection down. A scanner hitting our 444 sees a `444` status line (a non-standard, uninformative code) followed by an empty body and a close, whereas nginx's sends literally zero bytes. To make it byte-identical to nginx you'd need to abort the transport stream mid-response from below the HTTP layer (rama's `HttpServer` builds and flushes a response before returning); this is left as a follow-up. See `close_444()` in `src/proxy.rs`. |
+```sh
+# 1. a backend to proxy to (terminal 1)
+python3 -m http.server 8080
 
-### Other notes / limitations (per the stated non-goals)
+# 2. build
+cargo build --release
 
-- **No HTTP/3 / QUIC.**
-- **No rate limiting, metrics/Prometheus, caching.**
-- **No hot-reload for CLI-arg settings** — listen addresses, log dir, certs
-  dir, proxy-protocol mode, and log format are bound at startup and require a
-  restart (`sudo systemctl restart cauterp`). Everything in config.yaml
-  (domains, backends, routes, forward_* flags, cert paths) AND the
-  certificates themselves CAN be hot-reloaded without downtime via SIGHUP
-  (`sudo systemctl reload cauterp`); see "Hot-reload" below.
-- **No admin API / dashboard.**
-- **No load balancing** — each location's `proxy_pass` names exactly one
-  backend address; there is no round-robin / least-connections selection.
-- **HTTP streaming.** Response and request bodies are forwarded incrementally,
-  not buffered: a chunked / SSE / large-download response is flushed to the
-  client frame-by-frame as the backend produces it, and an upload is streamed
-  to the backend the same way (no whole-body buffering in memory). The access
-  log is streaming-aware as a result — see "Logs" below for how `bytes` and
-  `duration_ms` are computed for streams.
-- **Protocol upgrades (WebSocket, DERP, tailscale-control-protocol).** HTTP
-  protocol upgrades are transparently tunneled to the backend, not terminated.
-  Any genuine HTTP/1.1 upgrade — `Connection: upgrade` plus an `Upgrade:` token
-  — is forwarded to the backend with the same Host/SNI enforcement and
-  `X-Forwarded-*` spoofing protection as a normal request, and once the backend
-  answers `101 Switching Protocols`, the two connections are bridged as a **raw
-  byte tunnel** with `tokio::io::copy_bidirectional`. The HTTP/2
-  extended-CONNECT with `:protocol: websocket` (RFC 8441) is recognized too, and
-  its `200 OK` is handled. The token is not limited to `websocket`: this is what
-  makes a self-hosted [headscale](https://headscale.net/) work behind cauterp,
-  because Tailscale's control transport (`POST /ts2021` with `Upgrade:
-  tailscale-control-protocol`) and DERP relay (`GET /derp` with `Upgrade: DERP`)
-  are generic HTTP endpoints, not WebSocket-only ones. No frames are parsed by
-  cauterp, so every subprotocol, extension (e.g. `permessage-deflate`), and the
-  full wire format pass through untouched. The tunnel is symmetric and ends
-  when either side closes. A backend that refuses the upgrade (non-101/200
-  response) has its response passed through to the client and no tunnel is set
-  up. The tunnel itself is below the HTTP layer and is not subject to
-  `--body-idle-timeout-secs` (a long-lived idle tunnel is expected; the
-  backend's own idle/close timeouts govern it).
-- **Source IP.** The client IP used for `X-Real-IP` / `X-Forwarded-For` /
-  the fingerprint and access logs is resolved per connection: it prefers the
-  PROXY-protocol address (when enabled — see "PROXY protocol" below) and falls
-  back to the TCP peer (`SocketInfo::peer_addr`). Without PROXY protocol and
-  deployed directly (no LB), this is the real client IP.
-- **Fingerprints.** Three TLS-layer fingerprints are computed from rama's parsed
-  `ClientHello` at the peek stage and logged on the `tls clienthello fingerprint`
-  line for **every** connection (including rejected handshakes): **JA3**, **JA4**,
-  and **PeetPrint** (a TrackMe-inspired ClientHello fingerprint). If a ClientHello
-  is truncated within the peek timeout (the peer opens a TLS-looking connection but
-  never sends a complete hello), the fingerprint fields are logged as `n/a` and the
-  connection is logged anyway.
-- **Akamai HTTP/2 fingerprint.** A fourth fingerprint, the Akamai h2 fingerprint
-  (client SETTINGS frame, WINDOW_UPDATE, PRIORITY frames, and pseudo-header
-  order), is logged on a **separate** `h2 fingerprint` line — but only for
-  accepted HTTP/2 requests, because HTTP/1.1 has no SETTINGS frame and rejected
-  connections fail the handshake before any HTTP/2 data arrives. This is inherent
-  to an h2 fingerprint, not a bug. At the default `RUST_LOG=info`, http/1.1 requests
-  produce no h2-fingerprint output; at `cauterp=debug` a `not available` line is
-  emitted for them.
-- **Backend protocol.** A `proxy_pass: "http://..."` location speaks plain
-  HTTP to the backend; `proxy_pass: "https://..."` speaks HTTP/1.1 over TLS
-  (verification on, system roots, no mTLS, no SNI override). The `Host` header
-  sent to the backend is the original public domain (preserved), not the
-  backend address.
-- **`X-Forwarded-*` headers.** On every proxied request we set (overwriting
-  any client-supplied values of the same name):
-  - `X-Real-IP` — the actual TCP peer address's IP, from `SocketInfo`
-    (the same source used for fingerprint logging; rama's HTTP server
-    propagates it onto the request extensions).
-  - `X-Forwarded-For` — the same peer IP.
-  - `X-Forwarded-Proto` — `https`, since we only ever proxy after TLS
-    termination.
-  - `Host` — the public domain (unchanged from before).
-  We overwrite rather than append because we do not trust client-supplied values for
-  these: an attacker could otherwise spoof their own IP or claim a different
-  protocol. **Tradeoff:** `X-Forwarded-For` is single-hop — it carries
-  only *our* peer's IP, not any pre-existing client chain the client may have
-  sent. If cauterp ever sits behind another trusted proxy that already maintains a
-  chain, continuing that chain (appending our peer IP to the existing value
-  rather than replacing it) would be the right move, but that requires a
-  notion of trusted upstreams we don't have yet, so for now we replace
-  unconditionally.
-- **`X-Forwarded-Host` / `X-Forwarded-Port` (opt-in, per domain).** Both are
-  *stripped* on every proxied request (so a client cannot spoof them) and, by
-  default, not re-added — minimal surface. A domain may opt in via
-  `forward_host: true` (sends `X-Forwarded-Host` = the public domain) and/or
-  `forward_port: true` (sends `X-Forwarded-Port` = `443`, the public TLS
-  port). Enable only if your backend reads these headers. See
-  [Configuration](#configuration).
+# 3. self-signed certs for the two example domains in config.yaml
+for d in example.local second.example.local; do
+  mkdir -p "certs/$d"
+  openssl req -x509 -newkey rsa:2048 -nodes -days 365 \
+    -subj "/CN=$d" -addext "subjectAltName=DNS:$d" \
+    -keyout "certs/$d/privkey.pem" -out "certs/$d/fullchain.pem"
+done
 
-## File layout
+# 4. run on unprivileged ports (terminal 2; :443/:80 need root or CAP_NET_BIND_SERVICE)
+CAUTERP_CONFIG=config.yaml CAUTERP_CERTS_DIR=certs \
+CAUTERP_HTTPS_ADDR=127.0.0.1:8443 CAUTERP_HTTP_ADDR=127.0.0.1:8080 \
+./target/release/cauterp
 
+# 5. request it (terminal 3)
+curl -k --resolve example.local:8443:127.0.0.1 https://example.local:8443/
 ```
-Cargo.toml          # rama (rustls + aws-lc + http-full), tokio, tracing(+subscriber), serde, serde_norway
-config.yaml          # example: domains[].name -> domains[].locations[].proxy_pass
-src/main.rs          # wiring: config load, cert load, :443 + :80 listeners, graceful shutdown
-src/tls.rs           # SNI cert resolver + fail-closed handshake (DynamicConfigProvider)
-src/fingerprint.rs   # JA3/JA4 extraction + per-connection logging
-src/proxy.rs         # Host/SNI check + nginx-style location matching + request forwarding
-README.md            # this file
-```
+
+Step 5 prints the directory listing from the backend. Replacing the SNI with an
+unconfigured name makes the handshake fail instead — that is the fail-closed
+behaviour working, and the failure is logged with its fingerprint.
+
+## What it does
+
+| Area | What you get |
+| --- | --- |
+| TLS termination | Per-domain certificates chosen by SNI; TLS 1.2/1.3; per-domain minimum version, ALPN and optional client-certificate auth. Fail-closed: no default certificate unless a `default` section opts in. |
+| Host routing | Exact names and `*.suffix` wildcards (one label); exact wins, then the longest wildcard suffix. nginx-style `locations` matching on segment-boundary prefixes, longest wins. |
+| Actions | Forward to a backend (`proxy_pass`), forward across a balanced group (`upstreams`), answer directly (`return`: status, redirect, or body), or serve files from disk (`root`). |
+| Upstreams | Weighted `round_robin`, `least_conn`, `ip_hash`; up to 5 transport-level retries for idempotent requests; passive health with exponential parking; upstream TLS with extra CAs, SNI override and mTLS. |
+| Static files | `index`, SPA fallback, autoindex, `ETag`/`Last-Modified`/`304`, single-range `206`/`416`, and per-domain `error_page` files. |
+| Access control | nginx `allow`/`deny` CIDRs, HTTP basic auth, per-location body cap, response headers, and `trusted_proxies` for real-client-IP resolution. |
+| Admission control | Process-wide and per-IP concurrency caps, a global per-IP token bucket, and per-location `limit_req`. |
+| Observability | `/metrics` (Prometheus text), `/health`, `/status` (JSON) on a reserved `service` domain the proxy answers itself. |
+| Access log | `text`, `json` or Apache `combined`; request ids echoed to client and backend; upstream status, header time, total time and retry count. |
+| Fingerprints | JA3, JA4 and PeetPrint for every ClientHello including rejected ones; Akamai h2 fingerprint for accepted HTTP/2 requests. |
+| Transport | HTTP/1.1 and HTTP/2 frontend; streaming request and response bodies; WebSocket/DERP/generic HTTP upgrades tunneled as raw bytes. |
+| Operations | All-or-nothing `SIGHUP` reload, `--validate` pre-deploy report, `--dump-config`, PROXY protocol (`off`/`peek`/`enforce`), certificate-expiry monitoring, systemd unit and Docker image. |
+
+### What it does not do
+
+- **HTTP/3 / QUIC.** No UDP listener and no `Alt-Svc: h3`; clients fall back to
+  HTTP/2 over TCP.
+- **Response caching.** Static files answer conditional requests, but nothing
+  is cached between requests.
+- **gzip or brotli compression.** Response bodies are forwarded as produced.
+- **ACME / Let's Encrypt issuance.** Certificates are provisioned and renewed
+  outside cauterp; a renewal hook should send `SIGHUP`.
+- **An admin API or dashboard.** The control socket exists and answers an empty
+  command line with `OK` (a ping), but has no command dispatch yet.
+- **Metrics anywhere except the reserved domain**, and no per-path or
+  per-client labels — cardinality is bounded by the config.
+- **Active upstream health checks.** Members are judged by real request
+  outcomes only.
+- **`proxy_pass` path rewriting, regex locations, or named locations.** The
+  request path is forwarded unchanged.
+
+### Caveats worth knowing
+
+- **`444` is an HTTP-layer approximation.** nginx writes zero bytes and closes
+  the socket; cauterp builds a `444` response with `Connection: close` and an
+  empty body. A scanner sees a non-standard status line rather than silence.
+- **`X-Forwarded-For` is single-hop.** It carries the connection's peer
+  address (or PROXY-protocol source), and any client-supplied chain is
+  stripped. `trusted_proxies` changes only which address `allow`/`deny` treats
+  as the client — it walks a trusted chain right-to-left to the first untrusted
+  hop — but the header sent to the backend, and the address rate limits count,
+  stay the connection peer.
+- **`proxy_pass` takes an authority only.** `http://host:port` or
+  `https://host:port`, no path, no query. The request's own path and query are
+  forwarded unchanged.
+- **The access log covers proxied requests.** `444`s are WARN lines on the
+  error log; `return`, static-file and reserved-domain responses produce no
+  access line.
+- **Counters reset** on restart and, for rate limits, on every reload.
 
 ## Configuration
 
-`config.yaml` maps each domain (the TLS SNI hostname **and** the HTTP
-`Host`) to one or more nginx-style `location` blocks. A domain with a single
-location that proxies to a backend is the minimal case:
+The config is YAML with an nginx-shaped `locations` schema. `config.yaml` in
+this repository is a runnable annotated example; the sections below are the
+reference. The schema is closed: an unknown key is a startup error that names
+the field, its line and accepted alternatives. See
+[docs/config.md](docs/config.md) for validation rules, `--dump-config` and
+reload diagnostics.
 
 ```yaml
+trusted_proxies: ["127.0.0.1/32"]        # optional
+limits: { max_connections: 5000, connections_per_ip: 200 }
 domains:
-  - name: example.local
+  - name: app.example.com
+    cert_path: /etc/letsencrypt/live/app/fullchain.pem
+    key_path: /etc/letsencrypt/live/app/privkey.pem
+    forward_host: true
+    forward_port: true
+    error_page: { "404": /srv/www/404.html }
+    tls: { min_version: "1.2", alpn: ["h2", "http/1.1"], client_auth: none }
     locations:
-      - proxy_pass: "http://127.0.0.1:8080"
-
-  - name: second.example.local
-    locations:
-      - proxy_pass: "http://127.0.0.1:8081"
-```
-
-Each entry in `domains` may also specify explicit cert/key paths, overriding
-the `certs/<domain>/` convention. This is useful when your certs already
-live elsewhere (e.g. Certbot's `/etc/letsencrypt/live/<domain>/`) and you
-don't want to symlink around that layout:
-
-```yaml
-domains:
-  - name: littlest.strangled.net
-    cert_path: /etc/letsencrypt/live/littlest.strangled.net/fullchain.pem
-    key_path: /etc/letsencrypt/live/littlest.strangled.net/privkey.pem
-    locations:
-      - proxy_pass: "http://127.0.0.1:4000"
-
-  - name: example.local
-    # no cert_path/key_path -> falls back to certs/example.local/{fullchain,privkey}.pem
-    locations:
-      - proxy_pass: "http://127.0.0.1:8080"
-```
-
-`cert_path` and `key_path` are independent; in practice you set both or
-neither. If one resolves and the other doesn't, startup fails at cert-load
-time with a clear per-domain error (see `CertStore::load` in `src/tls.rs`).
-
-### Location blocks (nginx-style)
-
-A `locations` entry matches a URL path prefix and either proxies
-the request to a backend or answers it directly (nginx's `return`). Exactly
-one action per location:
-
-  - `proxy_pass: "http://127.0.0.1:8080"` (or `"https://host:port"` for a
-    TLS backend) forwards the request. The URL **scheme** selects plain HTTP
-    vs TLS, and the **port is part of the URL**. The request path and query
-    are forwarded unchanged, and the original `Host` header (the public
-    domain) is preserved.
-  - `return: 404` answers the request directly with that HTTP status and an
-    empty body — nginx's `return 404;`.
-  - `return: { status: 301, location: "https://elsewhere/" }` answers with
-    a redirect — nginx's `return 301 https://elsewhere/;`.
-
-`path` defaults to `/` (matches everything) when omitted. Matching is a
-**path-segment boundary** prefix match (longest wins): `/api` matches `/api`
-and `/api/...` but **not** `/api-v2` (which falls through to the next longest
-match, or 404 if none). The path is forwarded to the backend **unmodified**
-— no rewrite, no regex, no query-string routing.
-
-```yaml
-domains:
-  - name: littlest.strangled.net
-    locations:
-      - proxy_pass: "http://127.0.0.1:4000"   # path: / (default) -> matches everything
       - path: /api
         proxy_pass: "http://127.0.0.1:5000"
-      - path: /admin
-        return: 403
+      - path: /
+        root: /srv/www/site
+default:                                  # optional catch-all host
+  locations: [ { proxy_pass: "http://127.0.0.1:9999" } ]
+service:                                  # optional reserved domain
+  name: status.example.com
+  metrics: true
 ```
 
-A trailing slash on a prefix is stripped at load time (`/api/` ≡ `/api`); the
-root `/` matches every path. A prefix that does not start with `/` is a config
-error (startup fails with a clear per-domain message). A domain with no
-`locations` at all answers 404 for every path (like nginx with no
-`location` block).
+### Hosts and the top level
 
-### `X-Forwarded-Host` / `X-Forwarded-Port` (opt-in, per domain)
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `domains` | `[]` | List of served hosts. A domain with no `locations` answers `404` for every path. |
+| `domains[].name` | required | The SNI and HTTP `Host` this entry serves. Exact (`app.example.com`) or a wildcard `*.example.com`; `*` matches exactly one label. |
+| `domains[].cert_path`, `key_path` | `<certs_dir>/<name>/{fullchain,privkey}.pem` | Explicit certificate and key paths. Set both or neither. |
+| `domains[].forward_host`, `forward_port` | `false` | Send `X-Forwarded-Host` (the public name) and/or `X-Forwarded-Port: 443`. Both headers are stripped when false. |
+| `domains[].error_page` | `{}` | Status string → absolute file path. Covers local `404`s and upstream `500`/`502`/`503`/`504`; a backend's own `4xx` is never replaced. |
+| `default` | absent | Opt-in catch-all host for unmatched or missing SNI. Takes `locations`, `cert_path`, `key_path`, `forward_host`, `forward_port` and `error_page`; the cert defaults to `<certs_dir>/default/`. Its `error_page` table is accepted but not applied today — set it on the `domains` entry. |
+| `service` | absent | Reserved host the proxy answers itself. Takes `name`, `reserve_default`, `cert_path`, `key_path`; see [Observability](#observability). |
 
-By default both headers are stripped on every proxied request (clients cannot
-spoof them) and **not** re-added. A domain may opt in:
+Names are lowercased and stripped of one trailing dot at load time; duplicates
+after normalisation are rejected. Among wildcard patterns the longest suffix
+wins, and an exact name always beats a pattern. `default.forward_host` sends the
+*requested* name, since the catch-all has none of its own.
 
-```yaml
-domains:
-  - name: app.example.com
-    forward_host: true   # send X-Forwarded-Host: app.example.com
-    forward_port: true   # send X-Forwarded-Port: 443
-    locations:
-      - proxy_pass: "http://127.0.0.1:8080"
-```
+`reserve_default: true` also reserves the no-domain route: requests whose
+`Host` matches no configured domain are answered by the service handlers instead
+of the catch-all. A handshake with no SNI at all still needs a `default`
+certificate before any HTTP request exists to route.
 
-`X-Forwarded-Port` is set to `443` (the public TLS port we terminate), matching
-the always-on `X-Forwarded-Proto: https`. Enable only if your backend actually
-reads these headers.
+### Routing and actions
 
-A domain listed here but missing its cert files on disk is a startup error (the
-process refuses to run, rather than silently failing closed at handshake time).
+| Location key | Default | Meaning |
+| --- | --- | --- |
+| `path` | `/` | Segment-boundary prefix. `/api` matches `/api` and `/api/...`, not `/api-v2`; the longest match wins. Trailing `/` is stripped; non-`/`-prefixed paths are errors. |
+| `proxy_pass` | — | One backend, `http://host:port` or `https://host:port`. The scheme selects plain HTTP or TLS; the port is required in practice. |
+| `upstreams` | — | Alternative to `proxy_pass`: a list of members with `proxy_pass` and optional `weight`. |
+| `return` | — | Answer directly: `404`, `{ status: 301, location: "https://..." }`, or `{ status: 200, body: "ok\n", content_type: "text/plain" }`. A body requires a 2xx–5xx status; `content_type` defaults to `text/plain; charset=utf-8`. |
+| `root` | — | Serve files from this absolute directory (see [Static files](#static-files)). |
 
-> **Note: automatic issuance (ACME/Let's Encrypt) is a future TODO.** This
-> pass only makes it easier to *point at* manually-provisioned or
-> externally-renewed certificates. There is no HTTP-01 challenge handling,
-> renewal scheduling, or rate limiting here yet — if you reach for an ACME
-> crate, that belongs in a separate, larger feature.
+Exactly one action per location. Request paths are **not rewritten**: the path
+and query a client sends are what the backend receives, and the original
+`Host` header is preserved. A path matching no location answers `404`.
 
-### Catch-all host (optional)
+### Upstreams and balancing
 
-By default cauterp is **fail-closed**: a TLS ClientHello whose SNI is not
-listed under `domains` (or that carries no SNI) is rejected at the
-handshake with **no certificate presented** and no domain leaked back to the
-scanner. This is the security model the proxy is designed around.
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `upstreams[].proxy_pass` | required | Member address, same rules as `proxy_pass`. |
+| `upstreams[].weight` | `1` | Share of the round-robin cycle. |
+| `strategy` | `round_robin` | `round_robin`, `least_conn`, or `ip_hash` (FNV-1a over client IP and domain; one client sticks to one member). |
+| `retries` | `0` | Extra attempts (0–5) on a different member, only for transport failures of idempotent requests whose body is complete. `POST` is never replayed. |
+| `upstream_tls.verify` | `true` | Verify the `https://` member's chain and name. `false` is for lab backends and cannot be combined with `trusted_ca`. |
+| `upstream_tls.trusted_ca` | — | Extra trust anchors, additive to the system roots. |
+| `upstream_tls.server_name` | — | SNI/certificate name when it differs from the URL host. |
+| `upstream_tls.client_cert`, `client_key` | — | Client certificate and key for mTLS; set together. |
 
-A `default` section **opts in** to a catch-all host instead: connections
-whose SNI matches no configured domain (or that have no SNI) are terminated
-with the default certificate and their HTTP requests are served by the
-default location blocks, so the proxy serves *everything* that reaches it rather than
-failing closed. The default host behaves like an entry in `domains` except that
-it has no `name` (any unmatched hostname maps to it):
+A stale pooled connection closed by an idle backend is replayed once on a fresh
+connection regardless of `retries`. Three consecutive transport failures park a
+member for 1s, doubling to 30s; a success resets it. All members parked still
+means one is tried. The full selection, retry and health rules are in
+[docs/upstreams.md](docs/upstreams.md).
 
-```yaml
-default:
-  locations:
-    - proxy_pass: "http://127.0.0.1:9999"
-  # cert_path: /etc/certs/default/fullchain.pem   # default: <certs_dir>/default/
-  # key_path: /etc/certs/default/privkey.pem
-  # locations:
-  #   - path: /api
-  #     proxy_pass: "http://127.0.0.1:5000"
-```
+### TLS
 
-- Its certificate files resolve to `<certs_dir>/default/{fullchain,privkey}.pem`
-  unless `cert_path`/`key_path` are set; a missing/unreadable default cert is a
-  startup (and reload) error, just like a domain cert.
-- It supports the same location blocks (under `default.locations`, longest
-  match wins, falls through to 404 if none match), `forward_host`/`forward_port`,
-  and `https://` `proxy_pass` options as a domain.
-- **The anti-smuggling invariant is unchanged**: when both the SNI and the
-  HTTP `Host`/authority are present and they *disagree*, the request is still
-  rejected (`444`) — the catch-all never silently routes a mismatched pair.
-  A config with no `domains` but a `default` is valid (a pure catch-all).
-- The default cert + backend are hot-reloaded on `SIGHUP` like everything else.
+Certificate files are resolved per domain as above; every cert and key is read
+and checked at startup, on `--validate`, and on every reload. The private key
+must match the certificate, and the leaf's `subjectAltName` must cover the
+configured name (a wildcard SAN can cover several exact rules).
 
-### Reserved service domain (optional)
+| `tls` key | Default | Meaning |
+| --- | --- | --- |
+| `min_version` | `"1.2"` | `"1.2"` or `"1.3"`. |
+| `alpn` | `["h2", "http/1.1"]` | Non-empty, no repeats; only `h2` and `http/1.1` are accepted. |
+| `client_auth` | `none` | `none`, `request` (verify if presented, accept absence), or `require` (abort the handshake without a valid certificate). |
+| `client_ca` | — | PEM roots for client certificates. Required exactly when `client_auth` is not `none`. |
 
-A `service` section reserves a domain that the proxy answers **itself** —
-built-in routes (a future dashboard, `/health`) that are forwarded to **no
-backend**. Today every request to the reserved domain returns a small
-hello-world page as a placeholder.
+The reserved `service` domain and the `default` catch-all have no `tls` block and
+always use the process default. Fail-closed SNI resolution, wildcard
+precedence and mTLS details are in [docs/tls.md](docs/tls.md).
 
-```yaml
-service:
-  name: service.local       # reserved hostname, served by the proxy
-  reserve_default: false    # also reserve the no-domain default route
-```
+### Access control
 
-- `name` needs a certificate like any server, loaded from
-  `<certs_dir>/<name>/{fullchain,privkey}.pem` (or explicit
-  `cert_path`/`key_path`). It must **not** also be listed under `domains` —
-  a domain is either proxied or reserved, never both (rejected at config load).
-- `reserve_default: true` also reserves the **no-domain default route**: any
-  request whose host matches no configured domain (the `default` catch-all, or
-  fail-closed when there is no `default`) is answered by the service page
-  instead of a backend. When true, a configured `default` backend is shadowed
-  for the "no domain" path.
-- The service domain participates in cert hot-reload + expiry monitoring like a
-  normal domain, and its SNI is reported as `resolved` in the fingerprint log.
-- The anti-smuggling invariant still applies: a mismatch between SNI and
-  `Host` is rejected (`444`) even for the service domain.
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `trusted_proxies` (top level) | `[]` | CIDRs whose `X-Forwarded-For` chain is believed. Without it the header is ignored and the peer is the client. |
+| `allow` / `deny` | `[]` | CIDRs or `all`. Every `allow` entry is consulted before every `deny` entry; the first match wins and no match allows. `allow: [lan]` + `deny: ["all"]` is an allowlist. |
+| `basic_auth.realm` | required | Realm for the `WWW-Authenticate` challenge. |
+| `basic_auth.users_file` | required | `user:secret` lines; `secret` is a 64-digit hex SHA-256, or `{plain}password` for testing only. Blank lines and `#` comments are ignored. |
+| `max_body_bytes` | unset | Per-location request-body cap; larger declared bodies get `413`, chunked uploads abort at the cap, `0` rejects any declared body. The CLI-level body limit remains an outer bound. |
+| `add_header` | `{}` | Response headers inserted on every response from the location, overwriting backend values. `Connection`, `Content-Length` and `Transfer-Encoding` are rejected. |
 
-### Upstream TLS (https:// backends)
+Checks run in order: `allow`/`deny`, then `basic_auth`, then `max_body_bytes`.
+Rejections are `403`, `401` (with the challenge) or `413`, with an empty body and
+one WARN line. Users files are re-read on reload. See
+[docs/access-control.md](docs/access-control.md).
 
-A backend may be spoken to over TLS instead of plain HTTP. Use an `https://`
-URL in a location's `proxy_pass`:
+### Rate limiting and connection limits
 
-```yaml
-domains:
-  - name: app.example.com
-    locations:
-      - proxy_pass: "https://10.0.0.5:8443"
-```
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `limits.max_connections` | unset | Concurrent in-flight requests, process-wide. |
+| `limits.connections_per_ip` | unset | Concurrent in-flight requests per client IP. |
+| `limits.rate.rps`, `burst` | unset | Global token bucket per client IP, applied before routing. |
+| `limit_req.rps`, `burst` | unset | Per-location token bucket, applied after the location matches. |
+| `limit_req.key` | `ip` | `ip` (per client), `domain` (per requested host), or `location` (one bucket for everyone). |
+| `limit_req.status` | `429` | `429` or `503`; both send `Retry-After: 1`. |
 
-The scheme is the only knob: `https://` opens a TLS connection to the backend,
-`http://` opens a plain-HTTP one. This is independent of the **frontend** TLS
-termination, which always uses the per-domain cert under `certs/<domain>/`.
+Concurrency caps are non-blocking: an over-limit request is rejected
+immediately with `503`, not queued. Limits count requests, not TCP connections,
+and are keyed on the same real client IP the access rules use. Buckets live in
+bounded shards that evict least-recently-used entries. A reload rebuilds every
+limiter from zero. See [docs/rate-limiting.md](docs/rate-limiting.md).
 
-The backend is spoken to as **HTTP/1.1 over TLS** (the request is normalized to
-HTTP/1.1 before forwarding, as for plain-HTTP backends). Verification is on
-against the system root store (no custom CA, no mTLS, no SNI override). If you
-need any of those knobs, the place to add them is `build_backend_client` in
-`src/proxy.rs` — they are a future enhancement, not currently configurable.
-Protocol upgrades (WebSocket, DERP, `tailscale-control-protocol`) to an
-`https://` backend are tunneled the same way as for plain HTTP. HTTP/2 to the
-backend (h2 over TLS) is a future enhancement.
+### Static files
 
-## Certificate directory
+`root` serves a directory from disk. `index`, `spa` and `autoindex` are only
+valid with `root`.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `root` | — | Absolute directory. Paths are percent-decoded once; any `..` segment is a `404`, and the resolved file must stay inside the canonicalised root. |
+| `index` | `["index.html"]` | File names tried in order for a directory; plain file names only, non-empty list. |
+| `spa` | `false` | Serve the first index file with `200` for unmatched paths (history-API fallback). Traversal rejections never fall back. |
+| `autoindex` | `false` | Render an HTML listing when a directory has no index. |
+
+Static responses carry `Content-Type` from the extension, `ETag` and
+`Last-Modified`, answer `304` for `If-None-Match`/`If-Modified-Since`, `206` for
+a single `Range`, and `405` for methods other than `GET`/`HEAD`. A directory URL
+without its trailing slash redirects `301`. See
+[docs/static-files.md](docs/static-files.md).
+
+### Observability
+
+The `service` section reserves a domain the proxy serves itself — never a
+backend:
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `name` | required | The reserved hostname the handlers are served on; needs a certificate like any domain and must not also appear under `domains`. |
+| `reserve_default` | `false` | Also answer no-domain requests with the service handlers; a `name` is still required. |
+| `metrics` | `true` | Serve `/metrics` and `/status`. `/health` is always served. |
+| `metrics_path` | `/metrics` | Scrape path; must start with `/`, may not be `/` or `/status`. |
+| `health_path` | `/health` | Liveness path; same restrictions and must differ from `metrics_path`. |
+
+Endpoints on the reserved domain: `/health` → `200 ok`, `/metrics` → Prometheus
+text, `/status` → JSON (`version`, `uptime_seconds`, `started_at`,
+`requests_total`, `errors_total`, per-domain counts), `/` → a hello page,
+anything else → `404`.
+
+Metrics: `cauterp_build_info`, `cauterp_uptime_seconds`,
+`cauterp_active_requests`, `cauterp_requests_total{domain,method,status}`,
+`cauterp_responses_total{domain,class}`, `cauterp_response_bytes_total{domain}`,
+`cauterp_request_duration_seconds{domain}` (histogram, time to response
+headers), `cauterp_upstream_errors_total{domain,kind}` (`connect`, `timeout`,
+`stale_retry`, `status_5xx`), `cauterp_rejected_total{reason}` (`sni_host_mismatch`,
+`unknown_domain`, `no_sni`; the `rate_limit`, `denied` and `auth` series are
+exported at zero until those rejections are wired to the registry), and
+`cauterp_config_reloads_total{result}`. No path or raw host is ever a label.
+See [docs/observability.md](docs/observability.md).
+
+### Logging
+
+Two files in `--log-dir`: `access.log.YYYY-MM-DD` (one line per proxied request,
+written when the body finishes) and `error.log.YYYY-MM-DD` (WARN and above).
+Both are gzipped after the day rolls over; archives older than
+`--log-retain-days` are deleted. Access lines also go to journald under target
+`cauterp::access`.
+
+`--log-format text|json|combined` selects `key=value`, one JSON object, or an
+Apache combined line with three trailing fields (`request_ms`, `upstream_ms`,
+`request_id`). Every line carries the request id: an incoming `X-Request-ID`
+that is 8–64 characters of `[A-Za-z0-9._-]` is kept, otherwise a new one is
+minted; the id is echoed to the client and sent to the backend. Upstream
+status, header time, total time, retry count, TLS version and JA3/JA4 are on
+the line. See [docs/access-log.md](docs/access-log.md).
+
+### CLI and environment
+
+Every flag has an environment variable; the flag wins, then the environment,
+then the default.
+
+| Flag | Environment | Default |
+| --- | --- | --- |
+| `--config`, `-c` | `CAUTERP_CONFIG` | `/etc/cauterp/config.yaml` |
+| `--log-dir`, `-l` | `CAUTERP_LOG_DIR` | `/var/log/cauterp` |
+| `--log-format` | `LOG_FORMAT` | `text` (`text`, `json`, `combined`) |
+| `--log-retain-days` | `CAUTERP_LOG_RETAIN_DAYS` | `14` (`0` keeps archives forever) |
+| `--certs-dir` | `CAUTERP_CERTS_DIR` | `/etc/cauterp/certs` |
+| `--https-addr` | `CAUTERP_HTTPS_ADDR` | `0.0.0.0:443` |
+| `--http-addr` | `CAUTERP_HTTP_ADDR` | `0.0.0.0:80` |
+| `--control-socket` | `CAUTERP_CONTROL_SOCKET` | `/run/cauterp/control.sock` (empty disables) |
+| `--proxy-protocol` | `CAUTERP_PROXY_PROTOCOL` | `off` (`off`, `peek`, `enforce`) |
+| `--backend-timeout-secs` | `CAUTERP_BACKEND_TIMEOUT_SECS` | `30` (whole retry sequence) |
+| `--max-request-body-bytes` | `CAUTERP_MAX_REQUEST_BODY_BYTES` | `10485760` |
+| `--body-idle-timeout-secs` | `CAUTERP_BODY_IDLE_TIMEOUT_SECS` | `60` (`0` disables) |
+| `--shutdown-grace-secs` | `CAUTERP_SHUTDOWN_GRACE_SECS` | `5` (keep small) |
+| `RUST_LOG` | — | `info` |
+
+`--validate` loads the config and every certificate without binding, prints a
+report (config path, domain and location counts, each domain's cert path and
+expiry, resolved actions) and exits non-zero on any problem. `--dump-config`
+prints the normalised effective config as re-parseable YAML. Neither creates a
+missing config file. If no config exists at a normal start, one is written from
+the built-in default and then loaded.
+
+CLI settings — listen addresses, log dir, certs dir, control socket,
+PROXY-protocol mode, log format, log retention, timeouts and shutdown grace —
+are bound at startup and are **not** reloadable. Everything in `config.yaml`,
+plus the certificates and users files, is.
+
+## Certificates
 
 ```
 certs/
   example.local/
     fullchain.pem
     privkey.pem
-  second.example.local/
-    fullchain.pem
-    privkey.pem
 ```
 
-## Generating self-signed certs for local testing
+Generate a self-signed pair for local testing:
 
 ```sh
-mkdir -p certs/example.local certs/second.example.local
-
-openssl req -x509 -newkey rsa:2048 -nodes \
-  -keyout certs/example.local/privkey.pem \
-  -out    certs/example.local/fullchain.pem \
-  -days 365 -subj "/CN=example.local" \
-  -addext "subjectAltName=DNS:example.local"
-
-openssl req -x509 -newkey rsa:2048 -nodes \
-  -keyout certs/second.example.local/privkey.pem \
-  -out    certs/second.example.local/fullchain.pem \
-  -days 365 -subj "/CN=second.example.local" \
-  -addext "subjectAltName=DNS:second.example.local"
+mkdir -p certs/example.local
+openssl req -x509 -newkey rsa:2048 -nodes -days 365 \
+  -subj "/CN=example.local" -addext "subjectAltName=DNS:example.local" \
+  -keyout certs/example.local/privkey.pem -out certs/example.local/fullchain.pem
 ```
 
-## Running
+`cauterp` checks every certificate at startup and every 24 hours thereafter.
+It logs INFO for a healthy cert, WARN within 30 days of expiry, ERROR when the
+*served* cert has expired, and WARN when the file on disk differs from the cert
+in memory (a renewal happened but nobody reloaded). Filter with
+`journalctl -u cauterp -g certificate`.
 
-Binding `:443` and `:80` needs root or the `CAP_NET_BIND_SERVICE`
-capability. For local testing you can either grant the capability or use
-non-privileged ports via env vars (defaults are the production ports):
+## Hot reload
 
 ```sh
-# Option A: grant the capability to the release binary (once, after build)
-cargo build --release
-sudo setcap 'cap_net_bind_service=+ep' target/release/cauterp
-./target/release/cauterp
-
-# Option B: run as root
-sudo ./target/release/cauterp
-
-# Option C: non-privileged ports for local testing
-CAUTERP_CONFIG=config.yaml \
-CAUTERP_CERTS_DIR=certs \
-CAUTERP_HTTPS_ADDR=127.0.0.1:8443 \
-CAUTERP_HTTP_ADDR=127.0.0.1:8080 \
-cargo run --release
+sudo systemctl reload cauterp     # ExecReload sends SIGHUP
+sudo kill -HUP "$(pidof cauterp)"
 ```
 
-Environment variables (all optional; a CLI flag overrides the env var, which
-overrides the default):
+The reload re-reads `config.yaml`, every certificate and key, and the basic-auth
+users files, then atomically swaps routing, TLS policies and limits. A parse or
+certificate failure swaps **nothing**; the old snapshot keeps serving, the
+failure names its stage (`config parse`, `routing build`, `cert load`) and path,
+and `cauterp_config_reloads_total{result="failed"}` increments.
 
-| Variable | Default | Purpose |
-|----------|---------|---------|
-| `CAUTERP_CONFIG` | `/etc/cauterp/config.yaml` | path to the config file |
-| `CAUTERP_CERTS_DIR` | `/etc/cauterp/certs` | directory containing `<domain>/` cert dirs |
-| `CAUTERP_LOG_DIR` | `/var/log/cauterp` | directory for `access.log` / `error.log` |
-| `CAUTERP_HTTPS_ADDR` | `0.0.0.0:443` | TLS listener bind address |
-| `CAUTERP_HTTP_ADDR` | `0.0.0.0:80` | plain-HTTP redirect listener bind address |
-| `RUST_LOG` | `info` | tracing filter (e.g. `warn`, `cauterp=debug`) |
-| `LOG_FORMAT` | *(human-readable)* | set to `json` for structured JSON logs |
-| `CAUTERP_SHUTDOWN_GRACE_SECS` | `5` | how long a restart/reload waits for in-flight requests; keep small — see "Restart window" |
+A restart is only needed for CLI settings. It costs a connection refusal for the
+length of the drain (`--shutdown-grace-secs`, default 5s); a long download in
+flight holds a connection to the deadline, so keep the grace small. A reload
+costs no interruption but resets rate-limit counters and balancing state.
 
-## Running under systemd
-
-For a production deployment, an installer script and a unit file are included
-(`scripts/install-systemd.sh` and `cauterp.service`).
-
-```sh
-sudo ./scripts/install-systemd.sh
-```
-
-The installer (idempotent — safe to re-run after a rebuild):
-
-- builds `target/release/cauterp` if it's not already built;
-- creates a dedicated non-root system user `cauterp` (`/usr/sbin/nologin`, no
-  home);
-- installs the binary to `/usr/local/bin/cauterp`;
-- creates `/etc/cauterp/` (config), `/etc/cauterp/certs/`, and
-  `/var/log/cauterp/` (owned by `cauterp`);
-- seeds `/etc/cauterp/config.yaml` from the repo example if none exists (it
-  never overwrites an existing config);
-- installs the unit to `/etc/systemd/system/cauterp.service` and runs
-  `daemon-reload`.
-
-It does **not** enable or start the service — do that after placing certs.
-
-The unit runs as `User=cauterp` (not root) and binds 80/443 via
-`AmbientCapabilities=CAP_NET_BIND_SERVICE` (granted at exec time, so there is
-no `setcap` on the binary — rebuilds don't lose the capability and `systemctl`
-ownership stays clean). Hardening: `NoNewPrivileges=true`,
-`ProtectSystem=strict`, `ProtectHome=true`,
-`ReadOnlyPaths=/etc/cauterp /usr/local/bin/cauterp`,
-`ReadWritePaths=/var/log/cauterp`, and `RuntimeDirectory=cauterp` (which is
-what makes `/run/cauterp/control.sock` bindable — `ProtectSystem=strict`
-leaves `/run` read-only, so without this the daemon runs with no control
-socket). `Restart=on-failure` with `RestartSec=5`.
-`LimitNOFILE=65536` raises the FD ceiling (a proxy under load can exhaust the
-default 1024, since each connection uses two FDs).
-
-### Certificate permissions
-
-The `cauterp` service user must be able to read the cert/key files.
-
-- **Default layout** (`<certs_dir>/<domain>/{fullchain,privkey}.pem`):
-  ```sh
-  chown root:cauterp /etc/cauterp/certs/<domain>/*.pem
-  chmod 0640 /etc/cauterp/certs/<domain>/*.pem
-  ```
-- **Certbot layout** (`cert_path`/`key_path` pointing at
-  `/etc/letsencrypt/live/<domain>/`): the `live/` symlinks and `archive/`
-  files are `root:root 0600` by default, so grant the `cauterp` user read
-  access via an ACL (persists across renewals):
-  ```sh
-  setfacl -R -m u:cauterp:rX /etc/letsencrypt/live /etc/letsencrypt/archive
-  ```
-
-### Validating config before deploy
-
-`cauterp --validate` loads the config and certificates and exits without
-binding or serving. Exit 0 = config + certs are good; non-zero = the error
-that would have crashed a real start. Use it in CI (or before `systemctl
-restart`) to catch a bad config before it reaches the box:
-
-```sh
-cauterp --validate --config /etc/cauterp/config.yaml --certs-dir /etc/cauterp/certs
-```
-
-What `--validate` checks:
-- config parses and normalizes (domain names, path prefixes)
-- no duplicate domain names, no duplicate path-prefixes within a domain
-- every domain's cert + key files exist and parse
-- cert-expiry status is logged (INFO/WARN/ERROR — but does NOT fail `--validate`)
-
-What it does **not** check: port availability (that's runtime state, not config
-correctness) and it does **not** auto-create a missing config (unlike a normal
-start, which writes a default config on a fresh system — validating a
-just-written default would be meaningless).
-
-### Status, logs, and reload
-
-```sh
-systemctl status cauterp          # is it running?
-journalctl -u cauterp -f          # live follow
-journalctl -u cauterp --since today
-```
-
-After **any** config.yaml change (adding/removing a domain, changing a
-backend, adding a route) **or** a certificate renewal, **reload** the
-service (zero downtime — in-flight connections keep their old config/cert,
-new requests/handshakes get the new one):
-
-```sh
-sudo systemctl reload cauterp
-```
-
-This is the nginx-equivalent: `systemctl reload cauterp` re-reads the full
-config.yaml + every cert+key from disk and atomically swaps the in-memory
-routing table, domain set, and cert maps. A Certbot renewal hook should run
-`systemctl reload cauterp`.
-
-A **restart** is only needed for CLI-arg settings that are bound at startup
-(listen addresses, log dir, certs dir, proxy-protocol mode, log format):
-
-```sh
-sudo systemctl restart cauterp
-```
-
-#### Restart window (`--shutdown-grace-secs`)
-
-Unlike a reload, a restart *is* a brief interruption: the daemon stops
-accepting, drains in-flight requests, then exits and the new process binds. So
-the restart window equals **how long the drain takes**, capped by
-`--shutdown-grace-secs` (default 5s).
-
-Keep that value small. A response body being streamed to a client — a large
-file or video download — holds its connection for the whole transfer, so a
-single download in flight at restart time makes the drain wait out the entire
-grace period, refusing new connections the whole time. Real traffic on this
-box has shown `/video/*.mp4` responses lasting **67 seconds**, which against
-the previous hardcoded 30s drained the full 30s on every restart. Downloads
-cut off at the deadline are not lost: clients resume them with a range
-request. Set `CAUTERP_SHUTDOWN_GRACE_SECS=0` to exit immediately.
-
-With no long downloads in flight the drain finishes in milliseconds, so most
-restarts are effectively instant. For anything routine (config, certs) prefer
-`systemctl reload`, which is genuinely zero-downtime.
-
-### Hot-reload
-
-Sending SIGHUP to cauterp (or `systemctl reload cauterp`, which does the same
-via `ExecReload`) re-reads config.yaml + every cert+key from disk and
-atomically swaps the in-memory routing table, domain set, and cert maps.
-New requests and TLS handshakes immediately see the updated config and
-certs; in-flight connections keep their old snapshot — zero downtime.
-
-```sh
-sudo systemctl reload cauterp     # via systemd's ExecReload
-# or directly:
-sudo kill -HUP $(pidof cauterp)
-```
-
-On success, cauterp logs:
-
-```
-INFO cauterp: SIGHUP received; reloading config and certificates
-INFO cauterp: config and certificates hot-reloaded successfully domains=2
-```
-
-followed by an immediate cert-expiry check of the newly loaded certs (same as
-the startup check). The reload is **all-or-nothing**: if config parse OR any
-cert load fails, NOTHING is swapped — cauterp logs an ERROR and keeps serving
-the previous config and certs:
-
-```
-ERROR cauterp: config reload failed; continuing with previous config and certificates
-ERROR cauterp: cert reload failed; continuing with previous config and certificates
-```
-
-**What SIGHUP reloads** (no restart needed): config.yaml contents (domain
-list, per-domain locations/forward_* flags, cert_path/key_path) and
-the certificate+key files on disk.
-
-**What requires a restart**: CLI-arg settings — listen addresses
-(`--https-addr`/`--http-addr`), log dir (`--log-dir`), certs dir
-(`--certs-dir`), proxy-protocol mode (`--proxy-protocol`), log format
-(`LOG_FORMAT`), and the shutdown grace (`--shutdown-grace-secs`).
-
-### Certificate expiry monitoring
-
-cauterp checks every domain's certificate expiry at **startup** and every **24h**
-thereafter, logging the result:
-
-- **INFO** `certificate is valid` — cert is healthy (>30 days to expiry).
-  Logged once at startup; suppressed in periodic checks (to avoid noise).
-- **WARN** `served certificate expires soon` — cert is within **30 days** of
-  expiry. Renew it before it's too late.
-- **ERROR** `served certificate is EXPIRED` — the *served* cert (the one loaded
-  in memory, not necessarily the one on disk) has expired. Clients are
-  rejecting it right now.
-- **WARN** `certificate renewed on disk; reload or restart required` — the
-  cert file on disk differs from the one loaded in memory (a renewal happened
-  but cauterp wasn't reloaded). Run `sudo systemctl reload cauterp` to pick up
-  the new cert without downtime.
-
-The monitor checks the **served** cert's expiry (the one loaded in memory),
-not the disk cert's — this is what catches the "operator renewed on disk but
-forgot to reload" case: the disk cert is fresh but cauterp is still serving
-the old one, and the WARN/ERROR will persist until a reload (or restart) picks
-up the new cert.
-
-Filter journalctl for cert-expiry lines:
-```sh
-journalctl -u cauterp -g "certificate"
-# Just warnings and errors:
-journalctl -u cauterp -g "EXPIRED|expires soon|reload or restart required"
-```
-
-## Running in Docker
-
-A multi-stage `Dockerfile` and a `docker-compose.yml` are included for
-container deployment. The image builds the release binary (LTO + stripped) on
-`rust:1-bookworm` (the `aws-lc-rs` crypto provider vendors and compiles the
-aws-lc C library, so the builder stage installs `cmake`/`perl`/`pkg-config`)
-and runs on a minimal `debian:bookworm-slim` as a **non-root** `cauterp` user.
-
-The daemon terminates TLS with its own loaded certs and forwards *plain* HTTP
-to backends, so it needs no system CA bundle at runtime. It is PID 1 in the
-container and handles signals directly: `docker stop` sends SIGTERM for a
-graceful drain, and `docker compose kill -s SIGHUP` hot-reloads config + certs
-with zero downtime (the nginx-equivalent of `systemctl reload cauterp`).
-
-By default the container listens on **8443** (TLS) and **8080** (http→https
-redirect) internally — unprivileged ports, so it runs without
-`CAP_NET_BIND_SERVICE` — and the compose file maps the host's `443→8443` and
-`80→8080`. Config and certs are mounted read-only from the host; logs go to a
-named volume.
-
-```sh
-# 1. Generate certs (see "Generating self-signed certs for local testing" above)
-#    into ./certs/<domain>/{fullchain,privkey}.pem, or mount your real certs.
-
-# 2. Edit config.yaml so its `proxy_pass` URLs point at real services. The
-#    committed config.yaml is an EXAMPLE with 127.0.0.1:8080/8081, which inside
-#    a container points at the container itself — change them to
-#    host.docker.internal:<port> (Docker Desktop) or another compose service.
-
-# 3. Build and run:
-docker compose up -d
-docker compose logs -f
-
-# Hot-reload config + certs (zero downtime):
-docker compose kill -s SIGHUP
-
-# Graceful stop (drains in-flight connections within stop_grace_period):
-docker compose down
-```
-
-To bind `443`/`80` **directly inside** the container (host maps `443:443` /
-`80:80`, and `X-Forwarded-Port` reflects the real public port), set
-`CAUTERP_HTTPS_ADDR=0.0.0.0:443` / `CAUTERP_HTTP_ADDR=0.0.0.0:80` in the
-compose `environment:` block and add `cap_add: [NET_BIND_SERVICE]` — see the
-commented `x-bind-443` alternative in `docker-compose.yml`.
-
-The same tunables documented in the env-var table above apply (set them in the
-compose `environment:` block); a CLI flag passed via `command:` overrides the
-env var, which overrides the default.
 ## PROXY protocol
 
-When cauterp sits behind a TCP load balancer (AWS NLB, GCP TCP LB, Cloudflare
-Spectrum, HAProxy, nginx stream, etc.), every connection's TCP peer is the LB,
-not the client — so `X-Real-IP`, `X-Forwarded-For`, the fingerprint `source_ip`,
-and the access log `remote_addr` would all show the LB's IP. PROXY protocol
-fixes this: the LB prepends a header to the TCP stream carrying the real
-client IP (+ port), which cauterp reads and uses instead.
+When a TCP load balancer sits in front, the peer address is the balancer. Set
+`--proxy-protocol`:
 
-Set `--proxy-protocol` (or `CAUTERP_PROXY_PROTOCOL`) to one of:
+- `off` (default): no parsing; the TCP peer is the client.
+- `peek`: parse a PROXY v1/v2 header when present, fall back to the peer when
+  not. Works with or without an LB.
+- `enforce`: require a header on every connection; a connection without one is
+  dropped before the TLS handshake.
 
-- **`off`** (default): no PROXY-protocol parsing. Client IP = TCP peer. Use
-  this when cauterp is deployed directly (no LB) — today's behaviour.
-- **`peek`**: auto-detect a PROXY header per connection. Works with OR without
-  a load balancer: a connection with no PROXY header falls back to the TCP
-  peer. Best for "available but not always behind an LB" (e.g. local dev and
-  prod share one config). Supports both PROXY v1 and v2.
-- **`enforce`**: require a PROXY header on every connection. Safest when
-  always behind an LB: if the LB stops sending the header (misconfig,
-  downgrade), the connection is rejected rather than silently falling back to
-  the LB's IP. A connection with no header is dropped (the PROXY parser errors
-  before the TLS handshake).
+Applies to the HTTPS listener only. The resolved address is what `X-Real-IP`,
+`X-Forwarded-For`, the access log and the fingerprints use.
 
-Applies to the **HTTPS listener only** (the :80 redirect listener does not
-parse PROXY protocol). When enabled, the real client IP flows through to:
-`X-Real-IP`, `X-Forwarded-For`, the TLS-fingerprint `source_ip`, the Akamai-h2
-`source_ip`, and the access-log `remote_addr`.
+## Deployment
 
-The single-hop `X-Forwarded-For` (just the client IP, no chain) is unaffected —
-cauterp still strips any client-supplied forwarding headers and writes its own
-trusted value (now the PROXY-provided IP when present).
+**systemd.** `sudo ./scripts/install-systemd.sh` builds and installs the binary,
+creates the `cauterp` user, seeds `/etc/cauterp/`, and installs the unit; it does
+not enable or start it. The unit runs unprivileged with
+`AmbientCapabilities=CAP_NET_BIND_SERVICE`, `ProtectSystem=strict`, a
+`RuntimeDirectory` for the control socket, and `LimitNOFILE=65536`. The service
+user needs read access to the cert and key files; for Certbot's `live/` and
+`archive/` directories use an ACL:
+`setfacl -R -m u:cauterp:rX /etc/letsencrypt/live /etc/letsencrypt/archive`.
 
-Under systemd, set this via the unit's `Environment=` (see `cauterp.service`):
-```ini
-Environment=CAUTERP_PROXY_PROTOCOL=peek   # or enforce
-```
+**Docker.** The multi-stage `Dockerfile` builds a release binary and runs it as
+a non-root user on `debian:bookworm-slim`. Inside the container it listens on
+8443/8080; `docker-compose.yml` maps 443→8443 and 80→8080 and mounts config and
+certs read-only. `docker compose kill -s SIGHUP` reloads. Point `proxy_pass` at
+`host.docker.internal:<port>` (or another compose service), not `127.0.0.1`,
+which inside the container is the container itself.
 
-## Logs
+## Development
 
-cauterp writes three log streams:
+Modules:
 
-- **`access.log.YYYY-MM-DD`** (in `log_dir`): one structured line per *proxied*
-  request (requests that reached a backend, including 502s). Rejected requests
-  (444) are not logged here. Fields: `remote_addr`, `method`, `path`, `domain`,
-  `backend`, `status`, `bytes`, `duration_ms`, `referer`, `user_agent`. Clean
-  format (no level/target prefix) for easy parsing.
+| File | Responsibility |
+| --- | --- |
+| `src/main.rs` | Config structs, parse/validate/normalise, CLI, listeners, graceful shutdown, SIGHUP reload, cert-expiry monitor, `DEFAULT_CONFIG`. |
+| `src/tls.rs` | Cert loading and validation, SNI resolution, per-domain TLS policy, fail-closed handshake. |
+| `src/proxy.rs` | Host/SNI enforcement, location matching, request forwarding, `return`, 444/502/504, X-Forwarded handling, upgrades. |
+| `src/upstream.rs` | Upstream groups, balancing, retries, passive health, upstream TLS. |
+| `src/access.rs` | Real client IP, `allow`/`deny`, basic auth, body cap, response headers. |
+| `src/ratelimit.rs` | Concurrency caps and token buckets (`limits`, `limit_req`). |
+| `src/files.rs` | `root` locations, conditional and range requests, `error_page` files. |
+| `src/metrics.rs` | Metric registry, Prometheus exposition, `/status`. |
+| `src/control.rs` | Unix control socket (line protocol; ping only today). |
+| `src/fingerprint.rs` | JA3/JA4/PeetPrint extraction and per-connection logging. |
+| `src/logging.rs` | Access/error logs, formats, rotation, gzip archival and retention. |
 
-  The line is written once the response body has *finished* streaming to the
-  client (not when the headers arrive), so for a long-lived stream (SSE, a
-  chunked download) it appears when the stream closes. `bytes` is the count of
-  body bytes actually sent — tallied off the streamed DATA frames, so it is
-  correct for `Transfer-Encoding: chunked` responses (which have no
-  `Content-Length`); a 502/504 with an empty body logs `0`. `duration_ms` is the
-  total request time (headers + body), matching nginx's `$request_time`, not
-  time-to-first-byte. If a client disconnects mid-stream the line is still
-  written, with the bytes sent before the disconnect.
-- **`error.log.YYYY-MM-DD`** (in `log_dir`): warnings and errors only (WARN+),
-  excluding access lines.
-- **stderr / journald**: INFO+ from everything, *including* access lines (so
-  access reaches journald under the default `RUST_LOG=info`). Carries
-  level+target for filtering.
+The schema is reflected in four places and must change together: the config
+structs (in `src/main.rs` and the feature modules), `DEFAULT_CONFIG` in
+`src/main.rs`, the committed `config.yaml`, and this README.
 
-Old log files are gzipped in place by a background task (today's file stays
-uncompressed).
-
-### Log levels
-
-- **WARN** — connection-level rejects: bad/missing SNI, unknown domain,
-  Host/SNI mismatch. These are expected adversarial traffic, not faults.
-- **ERROR** — cauterp itself is broken: backend unreachable, bad upstream
-  URI, config-load failure, bind failure.
-
-### Filtering journald
+Verification (there is no CI; this set is the verdict):
 
 ```sh
-# Just the TLS fingerprint lines (per connection, including rejected handshakes):
-journalctl -u cauterp -g "tls clienthello fingerprint"
-
-# Just the Akamai HTTP/2 fingerprint lines (accepted h2 requests only):
-journalctl -u cauterp -g "h2 fingerprint"
-
-# Just the access-log lines (per proxied request):
-journalctl -u cauterp -g "cauterp::access"
-
-# Just warnings and errors:
-journalctl -u cauterp -g "WARN|ERROR"
+cargo fmt --all -- --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+cargo run --release -- --validate --config config.yaml --certs-dir certs
 ```
 
-With `LOG_FORMAT=json`, the same filters become:
-```sh
-journalctl -u cauterp -g '"target":"cauterp::access"'
-journalctl -u cauterp -g '"level":"(WARN|ERROR)"'
-```
+`--validate` needs generated certificates. The binary needs `target/release`
+built first for the last line, or use `cargo run`. In a shared development
+checkout, build in the main checkout rather than a worktree: cargo keys its
+artifact cache by package path, and a second `target/` is both large and a way
+to measure the wrong tree.
 
-## Trying it out
+## Trying the security properties
 
-In one terminal, run a tiny backend:
-
-```sh
-python3 -m http.server 8080
-```
-
-In another, run cauterp (Option C above), then:
+Against the running example above:
 
 ```sh
 # works: SNI == Host == configured domain
@@ -750,18 +471,16 @@ curl -k --resolve example.local:8443:127.0.0.1 https://example.local:8443/
 curl -k --resolve example.local:8443:127.0.0.1 https://example.local:8443/ \
      -H "Host: other.example.local"
 
-# handshake fails (no usable cert): SNI not configured
+# handshake fails (no cert): SNI not configured
 curl -k --resolve nope.local:8443:127.0.0.1 https://nope.local:8443/
 
-# handshake fails (no usable cert): no SNI at all
+# handshake fails (no cert): no SNI at all
 curl -k https://127.0.0.1:8443/
 
-# :80 redirects to https
+# :80 answers 301 to https
 curl -v --resolve example.local:8080:127.0.0.1 http://example.local:8080/
 ```
 
-In the cauterp logs you'll see one `tls clienthello fingerprint` line per TLS
-connection (ja3/ja4 hash + raw string, source ip, sni, resolved domain)
-— including the failed-handshake attempts above.
-
-
+Each TLS connection produces one `tls clienthello fingerprint` line with
+source IP, SNI, resolved domain, JA3/JA4 and PeetPrint — including the failed
+handshakes.
