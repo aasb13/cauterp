@@ -17,8 +17,10 @@ license = "MIT OR Apache-2.0"
 rama = { version = "0.3", features = ["rustls", "aws-lc", "http-full", "haproxy"] }
 
 # Async runtime. rama is built on tokio; we need the multi-thread runtime plus
-# signal handling for graceful shutdown on SIGTERM/SIGINT.
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "net"] }
+# signal handling for graceful shutdown on SIGTERM/SIGINT. `sync` provides the
+# semaphores behind the per-IP and process-wide concurrency caps in ratelimit.rs
+# (a feature of the tokio crate already here, not a new dependency).
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "net", "sync"] }
 
 # Structured logging. tracing emits the JA3/JA4/connection log lines; the
 # subscriber initializes the global collector from RUST_LOG.
