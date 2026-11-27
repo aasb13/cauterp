@@ -307,8 +307,9 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-There is no CI and no harness beyond `cargo test`, so that set is the whole
-verdict. A change to config parsing, cert loading or the reload path also runs
+Those three commands are the verdict on integrated `master`; CI repeats them as
+`make check` and adds the end-to-end run, neither of which replaces this one.
+A change to config parsing, cert loading or the reload path also runs
 `cargo run --release -- --validate`, the pre-deploy gate described above; it
 needs a generated `certs/` directory, and a report that skips it says so and
 why.
