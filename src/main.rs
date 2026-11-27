@@ -489,15 +489,14 @@ impl Config {
                     ));
                 }
             } else {
-                if !service.reserve_default {
-                    problems.push(
-                        "service: reserves nothing: set `name`, `reserve_default`, or both"
-                            .to_string(),
-                    );
-                }
                 if service.reserve_default {
                     problems.push(
                         "service: `reserve_default: true` requires a `name` to serve".to_string(),
+                    );
+                } else {
+                    problems.push(
+                        "service: reserves nothing: set `name`, `reserve_default`, or both"
+                            .to_string(),
                     );
                 }
                 if service.cert_path.is_some() || service.key_path.is_some() {
