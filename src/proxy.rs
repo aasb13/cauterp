@@ -33,7 +33,7 @@
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -62,10 +62,14 @@ use rama::net::stream::SocketInfo;
 use rama::rt::Executor;
 use rama::service::BoxService;
 use rama::tls::SecureTransport;
-use rama::tls::client::TlsClientConfig;
+use rama::tls::client::{NegotiatedTlsParameters, TlsClientConfig};
+use rama::tls::fingerprint::{Ja3, Ja4};
 use rama::{Layer, Service};
 
 use serde::Deserialize;
+use time::OffsetDateTime;
+
+use crate::logging::{self, AccessLine};
 
 /// Resolve the client IP for a proxied request: prefer the PROXY-protocol
 /// address (a `Forwarded` extension inserted by rama's HaProxy layer, when
@@ -326,6 +330,29 @@ pub type ServiceMap = Arc<ArcSwap<Option<crate::ServiceConfig>>>;
 struct AccessInfo {
     domain: String,
     backend: String,
+    /// Status the backend answered with; `None` when the proxy synthesised the
+    /// response because the request never got one (unparseable upstream URI,
+    /// backend error, backend timeout).
+    upstream_status: Option<u16>,
+    /// Upstream error text for the 5xx WARN on the error log; `None` on success.
+    upstream_error: Option<String>,
+    /// Upstream timings; `None` when the request never reached the client
+    /// (the upstream URI did not parse), so there is no upstream time to report.
+    timing: Option<Arc<UpstreamTiming>>,
+    /// Backend dispatches beyond the first: 1 when the pooled connection turned
+    /// out stale and the request was replayed on a fresh one, else 0.
+    retries: u32,
+}
+
+/// Upstream timings for one proxied request, captured where each fact becomes
+/// known: `start` before the first dispatch, `headers` when the response headers
+/// (or the error) arrived, and `body_done` when the last upstream body frame was
+/// pulled — set from the body wrapper, so it is the real end of the upstream
+/// transfer rather than the moment the client finished reading it.
+struct UpstreamTiming {
+    start: Instant,
+    headers: Instant,
+    body_done: OnceLock<Instant>,
 }
 
 // ---------------------------------------------------------------------------
@@ -356,14 +383,90 @@ struct AccessInfo {
 /// instead of at header time.
 struct AccessLogContext {
     start: Instant,
+    started_at: OffsetDateTime,
     peer_ip: Option<std::net::IpAddr>,
     method: Method,
+    /// Origin-form request target (`/path?query`) as received, for the
+    /// `combined` request line.
+    target: String,
     path: String,
+    version: Version,
     domain: String,
     backend: String,
     status: u16,
+    upstream_status: Option<u16>,
+    upstream_error: Option<String>,
+    timing: Option<Arc<UpstreamTiming>>,
+    retries: u32,
+    tls_version: Option<&'static str>,
+    ja3: Option<String>,
+    ja4: Option<String>,
     referer: String,
     user_agent: String,
+    request_id: String,
+}
+
+/// Label for a [`rama::tls::ProtocolVersion`] on the access line, e.g.
+/// `TLSv1.3`. rama's own `Display` appends the wire value (`TLSv1_3 (0x0304)`),
+/// which no log tool understands; anything that is not a TLS stream version
+/// (SSLv3, DTLS, unknown) is reported as `other` rather than guessed.
+fn tls_version_label(version: rama::tls::ProtocolVersion) -> &'static str {
+    use rama::tls::ProtocolVersion;
+    match version {
+        ProtocolVersion::TLSv1_3 => "TLSv1.3",
+        ProtocolVersion::TLSv1_2 => "TLSv1.2",
+        ProtocolVersion::TLSv1_1 => "TLSv1.1",
+        ProtocolVersion::TLSv1_0 => "TLSv1.0",
+        _ => "other",
+    }
+}
+
+/// TLS version of this request's connection. rama's TLS acceptor stores the
+/// negotiated parameters on the connection extensions, which the HTTP server
+/// propagates to the request; when they are absent, the highest version the
+/// ClientHello offered is the closest honest answer (both sides always negotiate
+/// the highest version they share).
+fn negotiated_tls_version(req: &Request) -> Option<&'static str> {
+    if let Some(params) = req.extensions().get_ref::<NegotiatedTlsParameters>() {
+        return Some(tls_version_label(params.protocol_version));
+    }
+    let hello = req
+        .extensions()
+        .get_ref::<SecureTransport>()?
+        .client_hello()?;
+    let version = hello
+        .supported_versions()
+        .unwrap_or(&[])
+        .iter()
+        .copied()
+        .max()
+        .unwrap_or_else(|| hello.protocol_version());
+    Some(tls_version_label(version))
+}
+
+/// JA3 and JA4 hashes of the ClientHello that opened this request's connection.
+///
+/// The same fingerprints are logged once per connection at the peek stage
+/// (`fingerprint.rs`); they are recomputed here from the ClientHello rama caches
+/// on the request so the access line can be correlated with that connection log
+/// without carrying a connection id through the HTTP stack. Both hashes are
+/// computed with the negotiated version left unknown, exactly as the
+/// per-connection line does, so the two agree byte for byte.
+fn client_hello_fingerprints(req: &Request) -> (Option<String>, Option<String>) {
+    let Some(hello) = req
+        .extensions()
+        .get_ref::<SecureTransport>()
+        .and_then(SecureTransport::client_hello)
+    else {
+        return (None, None);
+    };
+    let ja3 = Ja3::compute_from_client_hello(hello, None)
+        .ok()
+        .map(|ja3| ja3.hash());
+    let ja4 = Ja4::compute_from_client_hello(hello, None)
+        .ok()
+        .map(|ja4| format!("{ja4}"));
+    (ja3, ja4)
 }
 
 pin_project! {
@@ -911,21 +1014,47 @@ impl Service<Request> for ProxyService {
     type Output = Response;
     type Error = Infallible;
 
-    async fn serve(&self, req: Request) -> Result<Response, Infallible> {
+    async fn serve(&self, mut req: Request) -> Result<Response, Infallible> {
         let start = Instant::now();
+        let started_at = OffsetDateTime::now_utc();
 
         // Capture access-log metadata before the request is consumed.
         let peer_ip = client_ip(&req);
         let method = req.method().clone();
+        let version = req.version();
+        let target = req.uri().request_target().into_owned();
         let path = req.uri().path_or_root().to_string();
         let user_agent = header_value_or_dash(req.headers().get(header::USER_AGENT));
         let referer = header_value_or_dash(req.headers().get(header::REFERER));
+        let tls_version = negotiated_tls_version(&req);
+        let (ja3, ja4) = client_hello_fingerprints(&req);
+
+        // Request identity: accept the client's `X-Request-ID` when it is well
+        // formed, else mint one. Either way the id is written back onto the
+        // request, so the backend receives exactly the id the access line and
+        // any 5xx WARN carry — a client-supplied value that fails validation is
+        // replaced, never forwarded.
+        let request_id_header = HeaderName::from_static(logging::REQUEST_ID_HEADER);
+        let supplied_id = req
+            .headers()
+            .get(&request_id_header)
+            .and_then(|v| v.to_str().ok());
+        let request_id = logging::resolve_request_id(supplied_id);
+        if let Ok(hv) = HeaderValue::from_str(&request_id) {
+            req.headers_mut().insert(request_id_header.clone(), hv);
+        }
 
         // Run the proxy logic. `serve_inner` returns access metadata only for
         // requests that were actually proxied (reached a backend, incl. 502);
         // rejected requests (444) return `None` and are logged at WARN inside
         // `serve_inner` instead, so the access log contains only proxied requests.
-        let (resp, access) = self.serve_inner(req).await;
+        let (mut resp, access) = self.serve_inner(req).await;
+
+        // Echo the id on every response this service produces (proxied, 502/504
+        // and 444 alike), so a client can quote it when reporting a failure.
+        if let Ok(hv) = HeaderValue::from_str(&request_id) {
+            resp.headers_mut().insert(request_id_header, hv);
+        }
 
         let resp = match access {
             Some(acc) => {
@@ -939,31 +1068,65 @@ impl Service<Request> for ProxyService {
                 // `CountingBody` counts as 0 bytes (correct — nothing streamed).
                 let ctx = AccessLogContext {
                     start,
+                    started_at,
                     peer_ip,
                     method,
+                    target,
                     path,
+                    version,
                     domain: acc.domain,
                     backend: acc.backend,
                     status: resp.status().as_u16(),
+                    upstream_status: acc.upstream_status,
+                    upstream_error: acc.upstream_error,
+                    timing: acc.timing,
+                    retries: acc.retries,
+                    tls_version,
+                    ja3,
+                    ja4,
                     referer,
                     user_agent,
+                    request_id,
                 };
                 let on_complete = move |bytes: u64| {
-                    let duration_ms = ctx.start.elapsed().as_secs_f64() * 1000.0;
-                    tracing::info!(
-                        target: crate::logging::ACCESS_LOG_TARGET,
-                        remote_addr = ?ctx.peer_ip,
-                        method = %ctx.method,
-                        path = %ctx.path,
-                        domain = %ctx.domain,
-                        backend = %ctx.backend,
-                        status = ctx.status,
-                        bytes = bytes,
-                        duration_ms = format!("{duration_ms:.3}"),
-                        referer = %ctx.referer,
-                        user_agent = %ctx.user_agent,
-                        "request",
-                    );
+                    let upstream_headers = ctx
+                        .timing
+                        .as_ref()
+                        .map(|t| t.headers.duration_since(t.start));
+                    // Total upstream time ends with the last upstream body frame;
+                    // a body that never completed (client gone, error mid-stream)
+                    // falls back to header time, the last moment we know it moved.
+                    let upstream = ctx.timing.as_ref().map(|t| {
+                        t.body_done
+                            .get()
+                            .copied()
+                            .unwrap_or(t.headers)
+                            .duration_since(t.start)
+                    });
+                    logging::emit_access(&AccessLine {
+                        remote_addr: ctx.peer_ip,
+                        method: ctx.method.as_str(),
+                        target: &ctx.target,
+                        path: &ctx.path,
+                        version: ctx.version,
+                        domain: &ctx.domain,
+                        backend: Some(ctx.backend.as_str()),
+                        status: ctx.status,
+                        upstream_status: ctx.upstream_status,
+                        upstream_error: ctx.upstream_error.as_deref(),
+                        bytes,
+                        duration: ctx.start.elapsed(),
+                        upstream,
+                        upstream_headers,
+                        retries: ctx.retries,
+                        tls_version: ctx.tls_version,
+                        ja3: ctx.ja3.as_deref(),
+                        ja4: ctx.ja4.as_deref(),
+                        referer: &ctx.referer,
+                        user_agent: &ctx.user_agent,
+                        request_id: &ctx.request_id,
+                        timestamp: ctx.started_at,
+                    });
                 };
                 resp.map(|b| Body::new(CountingBody::new(b, on_complete)))
             }
@@ -1228,7 +1391,17 @@ impl ProxyService {
             Ok(uri) => *req.uri_mut() = uri,
             Err(e) => {
                 tracing::error!(error = ?e, upstream = %upstream, "bad upstream uri");
-                return (bad_gateway(), Some(AccessInfo { domain, backend }));
+                return (
+                    bad_gateway(),
+                    Some(AccessInfo {
+                        domain,
+                        backend,
+                        upstream_status: None,
+                        upstream_error: Some(format!("bad upstream uri: {e}")),
+                        timing: None,
+                        retries: 0,
+                    }),
+                );
             }
         }
 
@@ -1250,7 +1423,17 @@ impl ProxyService {
         // version — so the request we forward is always a valid HTTP/1.1 request.
         if let Err(e) = adapt_request_version(&mut req, Version::HTTP_11) {
             tracing::error!(error = ?e, %domain, "failed to adapt request to HTTP/1.1");
-            return (bad_gateway(), Some(AccessInfo { domain, backend }));
+            return (
+                bad_gateway(),
+                Some(AccessInfo {
+                    domain,
+                    backend,
+                    upstream_status: None,
+                    upstream_error: Some(format!("request adaptation failed: {e}")),
+                    timing: None,
+                    retries: 0,
+                }),
+            );
         }
         // Preserve the original Host so the backend sees the public domain.
         if let Ok(hv) = HeaderValue::from_str(&domain) {
@@ -1334,6 +1517,12 @@ impl ProxyService {
         // body is then streamed back to the client and is itself capped by an
         // idle timeout (below) so a backend that trickles the body can't hold
         // the client connection open either.
+        //
+        // Upstream time starts here (the dispatch), not at `serve` entry, so the
+        // logged `upstream_ms` covers the backend exchange rather than the route
+        // lookup and header rewriting in front of it.
+        let upstream_start = Instant::now();
+        let mut retries = 0u32;
         let mut result = tokio::time::timeout(self.backend_timeout, client.serve(req)).await;
         if let Ok(Err(err)) = &result
             && let Some(parts) = replay
@@ -1345,11 +1534,21 @@ impl ProxyService {
                 "pooled backend connection was closed; retrying on a fresh connection",
             );
             let retry = Request::from_parts(parts, Body::empty());
+            retries = 1;
             result = tokio::time::timeout(self.backend_timeout, client.serve(retry)).await;
         }
+        // Response headers (or the failure that replaces them) are in: the
+        // upstream header time and every error path's timing end here.
+        let upstream_headers_at = Instant::now();
+        let upstream_timing = || UpstreamTiming {
+            start: upstream_start,
+            headers: upstream_headers_at,
+            body_done: OnceLock::new(),
+        };
 
         match result {
             Ok(Ok(mut resp)) => {
+                let upstream_status = Some(resp.status().as_u16());
                 // Strip hop-by-hop headers (RFC 7230 §6.1) the backend may have
                 // sent: `Connection`, `Keep-Alive`, `Proxy-*`, `TE`, `Trailer`,
                 // `Transfer-Encoding`, `Upgrade`, plus anything named in the
@@ -1376,14 +1575,48 @@ impl ProxyService {
                 if !is_upgrade {
                     strip_hop_by_hop_response_headers(resp.headers_mut());
                 }
+                // Mark the moment the upstream body ends (or is dropped early)
+                // inside the same wrapper the client streams from, so
+                // `upstream_ms` is the backend's real transfer time rather than
+                // the client's. An upgrade response carries no HTTP body — the
+                // tunnel takes the connection over — so it is left exactly as
+                // the `UpgradeLayer` expects and reports header time only.
+                let timing = Arc::new(upstream_timing());
+                let body_done = timing.clone();
                 (
-                    resp.map(|b| self.idle_timeout_body(b)),
-                    Some(AccessInfo { domain, backend }),
+                    resp.map(|b| {
+                        let body = self.idle_timeout_body(b);
+                        if is_upgrade {
+                            body
+                        } else {
+                            Body::new(CountingBody::new(body, move |_bytes| {
+                                let _ = body_done.body_done.set(Instant::now());
+                            }))
+                        }
+                    }),
+                    Some(AccessInfo {
+                        domain,
+                        backend,
+                        upstream_status,
+                        upstream_error: None,
+                        timing: Some(timing),
+                        retries,
+                    }),
                 )
             }
             Ok(Err(e)) => {
                 tracing::error!(error = ?e, %domain, %backend, "backend request failed");
-                (bad_gateway(), Some(AccessInfo { domain, backend }))
+                (
+                    bad_gateway(),
+                    Some(AccessInfo {
+                        domain,
+                        backend,
+                        upstream_status: None,
+                        upstream_error: Some(e.to_string()),
+                        timing: Some(Arc::new(upstream_timing())),
+                        retries,
+                    }),
+                )
             }
             Err(_elapsed) => {
                 tracing::error!(
@@ -1392,7 +1625,20 @@ impl ProxyService {
                     timeout_secs = self.backend_timeout.as_secs(),
                     "backend request timed out",
                 );
-                (gateway_timeout(), Some(AccessInfo { domain, backend }))
+                (
+                    gateway_timeout(),
+                    Some(AccessInfo {
+                        domain,
+                        backend,
+                        upstream_status: None,
+                        upstream_error: Some(format!(
+                            "backend did not answer within {}s",
+                            self.backend_timeout.as_secs()
+                        )),
+                        timing: Some(Arc::new(upstream_timing())),
+                        retries,
+                    }),
+                )
             }
         }
     }
