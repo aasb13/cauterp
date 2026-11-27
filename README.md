@@ -172,7 +172,7 @@ certificate before any HTTP request exists to route.
 | Location key | Default | Meaning |
 | --- | --- | --- |
 | `path` | `/` | Segment-boundary prefix. `/api` matches `/api` and `/api/...`, not `/api-v2`; the longest match wins. Trailing `/` is stripped; non-`/`-prefixed paths are errors. |
-| `proxy_pass` | — | One backend, `http://host:port` or `https://host:port`. The scheme selects plain HTTP or TLS; the port is required in practice. |
+| `proxy_pass` | — | One backend, `http://host:port` or `https://host:port`. The scheme selects plain HTTP or TLS; without a port the scheme's default applies. |
 | `upstreams` | — | Alternative to `proxy_pass`: a list of members with `proxy_pass` and optional `weight`. |
 | `return` | — | Answer directly: `404`, `{ status: 301, location: "https://..." }`, or `{ status: 200, body: "ok\n", content_type: "text/plain" }`. A body requires a 2xx–5xx status; `content_type` defaults to `text/plain; charset=utf-8`. |
 | `root` | — | Serve files from this absolute directory (see [Static files](#static-files)). |
@@ -247,9 +247,10 @@ one WARN line. Users files are re-read on reload. See
 
 Concurrency caps are non-blocking: an over-limit request is rejected
 immediately with `503`, not queued. Limits count requests, not TCP connections,
-and are keyed on the same real client IP the access rules use. Buckets live in
-bounded shards that evict least-recently-used entries. A reload rebuilds every
-limiter from zero. See [docs/rate-limiting.md](docs/rate-limiting.md).
+and are keyed on the connection's client address (the TCP peer, or the
+PROXY-protocol source when that mode is on). Buckets live in bounded shards that
+evict least-recently-used entries. A reload rebuilds every limiter from zero.
+See [docs/rate-limiting.md](docs/rate-limiting.md).
 
 ### Static files
 
@@ -285,7 +286,7 @@ backend:
 Endpoints on the reserved domain: `/health` → `200 ok`, `/metrics` → Prometheus
 text, `/status` → JSON (`version`, `uptime_seconds`, `started_at`,
 `requests_total`, `errors_total`, per-domain counts), `/` → a hello page,
-anything else → `404`.
+anything else → `404`, and a non-`GET` on a configured endpoint → `405`.
 
 Metrics: `cauterp_build_info`, `cauterp_uptime_seconds`,
 `cauterp_active_requests`, `cauterp_requests_total{domain,method,status}`,
@@ -453,11 +454,10 @@ cargo test
 cargo run --release -- --validate --config config.yaml --certs-dir certs
 ```
 
-`--validate` needs generated certificates. The binary needs `target/release`
-built first for the last line, or use `cargo run`. In a shared development
-checkout, build in the main checkout rather than a worktree: cargo keys its
-artifact cache by package path, and a second `target/` is both large and a way
-to measure the wrong tree.
+`--validate` needs generated certificates; the last command builds and runs
+the check. In a shared development checkout, build in the main checkout rather
+than a worktree: cargo keys its artifact cache by package path, and a second
+`target/` is both large and a way to measure the wrong tree.
 
 ## Trying the security properties
 
