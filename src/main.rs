@@ -96,6 +96,11 @@ pub struct DomainConfig {
     /// Enable only if the backend reads this header.
     #[serde(default)]
     pub forward_port: bool,
+    /// Optional per-domain TLS policy (`min_version`, `alpn`, `client_auth`,
+    /// `client_ca`). Absent = TLS 1.2 minimum, ALPN `h2`/`http/1.1`, no client
+    /// authentication. See [`crate::tls::DomainTlsConfig`].
+    #[serde(default)]
+    pub(crate) tls: Option<crate::tls::DomainTlsConfig>,
 }
 
 /// The optional `default` section of `config.yaml`: a catch-all host.
@@ -299,6 +304,10 @@ impl Config {
     ///     trailing FQDN dot — done once here so the cert store's SNI lookup,
     ///     the backends map, the fingerprint logger, and the proxy's Host/SNI
     ///     comparison all share one canonical key (RFC 1035 §3.1, RFC 6066 §3);
+    ///   - validate each name as an exact hostname or a `*.suffix` wildcard
+    ///     pattern (rejecting `*example.com`, a middle `*`, a one-label suffix)
+    ///     and each optional per-domain `tls` block (`min_version`, `alpn`,
+    ///     `client_auth` + `client_ca`);
     ///   - validate + resolve the `locations` of every domain and of the
     ///     `default` section (normalize the `path`, parse each
     ///     `proxy_pass` URL / `return`, reject duplicate paths) so a bad
@@ -325,6 +334,16 @@ impl Config {
             d.name = normalize_domain_name(&d.name);
         }
 
+        // Validate every configured name — a plain hostname, or a `*.suffix`
+        // wildcard pattern — and its optional `tls` block. Checked in the
+        // canonical form the cert store and the routing table are keyed by, so
+        // `*.Example.COM.` and `*.example.com` are decided identically (and the
+        // duplicate check below sees them as one pattern).
+        for d in &cfg.domains {
+            validate_domain_pattern(&d.name)?;
+            crate::tls::validate_domain_tls(d.tls.as_ref(), &d.name)?;
+        }
+
         // Normalize + validate the optional `service` reserved name.
         if let Some(service) = &mut cfg.service {
             if let Some(name) = &mut service.name {
@@ -332,6 +351,11 @@ impl Config {
                 if name.is_empty() {
                     return Err("service name must be a non-empty hostname".into());
                 }
+                // The reserved domain is answered by the proxy itself for one
+                // exact hostname; a wildcard there would make "which requests
+                // the proxy answers itself" depend on matching, so it is not
+                // accepted.
+                validate_domain_name(name)?;
             }
             // The section must reserve *something*.
             if service.name.is_none() && !service.reserve_default {
@@ -416,8 +440,110 @@ impl Config {
 /// trailing `.` (FQDN marker). Applied at config load time so every internal
 /// map is keyed identically; also reused by the proxy to normalize the SNI
 /// and request authority before comparison/lookup.
+///
+/// A `*.suffix` wildcard pattern survives this unchanged apart from case and
+/// the trailing dot (`*.Example.COM.` → `*.example.com`); the `*` itself is
+/// validated separately by [`validate_domain_pattern`].
 pub(crate) fn normalize_domain_name(name: &str) -> String {
     name.strip_suffix('.').unwrap_or(name).to_ascii_lowercase()
+}
+
+/// Validate an exact hostname: dot-separated non-empty labels of ASCII
+/// letters, digits, `-` and `_`, each at most 63 characters. No `*` is allowed
+/// — a wildcard is only ever a whole `domains[].name`, validated by
+/// [`validate_domain_pattern`].
+fn validate_domain_name(name: &str) -> Result<(), BoxError> {
+    if name.is_empty() {
+        return Err("domain name must be a non-empty hostname".into());
+    }
+    if name.contains('*') {
+        return Err(format!(
+            "domain name {name:?} must not contain `*`: only a `domains` entry may be \
+             a `*.suffix` wildcard pattern"
+        )
+        .into());
+    }
+    for label in name.split('.') {
+        if label.is_empty() {
+            return Err(format!(
+                "domain name {name:?} has an empty label: dot-separated names may not \
+                 start or end with a dot, nor contain two dots in a row"
+            )
+            .into());
+        }
+        if label.len() > 63 {
+            return Err(format!(
+                "domain name {name:?}: label {label:?} is longer than 63 characters"
+            )
+            .into());
+        }
+        if !label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return Err(format!(
+                "domain name {name:?}: label {label:?} may contain only ASCII letters, \
+                 digits, `-`, and `_`"
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+
+/// Validate a `domains[].name`, which may be a `*.suffix` wildcard pattern.
+///
+/// A pattern must be `*.` followed by at least two labels (`*.example.com`).
+/// `*` is only ever the whole first label: `*example.com` and `a.*.com` are
+/// rejected, as is `*.com` (a suffix of one label would cover an entire TLD).
+/// The pattern's matching semantics — exactly one label, exact beats wildcard,
+/// longest suffix wins — live in [`crate::tls::wildcard_matches`] and
+/// [`crate::tls::matched_pattern`].
+fn validate_domain_pattern(name: &str) -> Result<(), BoxError> {
+    let Some(suffix) = name.strip_prefix("*.") else {
+        if name.contains('*') {
+            return Err(format!(
+                "domain name {name:?}: `*` may only be the whole first label of a \
+                 `*.suffix` pattern (e.g. \"*.example.com\")"
+            )
+            .into());
+        }
+        return validate_domain_name(name);
+    };
+    if suffix.contains('*') {
+        return Err(format!(
+            "domain name {name:?}: `*` may only be the whole first label of a \
+             `*.suffix` pattern (e.g. \"*.example.com\")"
+        )
+        .into());
+    }
+    validate_domain_name(suffix)?;
+    if !suffix.contains('.') {
+        return Err(format!(
+            "wildcard domain {name:?}: the suffix must have at least two labels \
+             (e.g. \"*.example.com\")"
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// Resolve a request host to its key in the routing table, with the same
+/// precedence TLS certificate selection uses: an exact configured name wins,
+/// otherwise the wildcard pattern with the longest suffix (see
+/// [`crate::tls::matched_pattern`]).
+///
+/// Wildcard entries are stored in the routing table under their pattern
+/// (`*.example.com`), so without this a request that terminated TLS on the
+/// wildcard certificate would find no routing entry and answer 444. The
+/// returned key indexes `backends`; the request's own SNI/Host values are never
+/// rewritten, and their equality is still compared exactly in `proxy.rs`.
+/// `name` may be any case and may carry a trailing dot.
+pub(crate) fn lookup_domain<'a>(
+    backends: &'a HashMap<String, crate::proxy::RouteConfig>,
+    name: &str,
+) -> Option<&'a str> {
+    crate::tls::matched_pattern(backends, name)
 }
 
 /// Normalize a location `path`: it must start with `/`; a single trailing
@@ -1180,6 +1306,7 @@ async fn main() -> Result<(), BoxError> {
                     key_path: None,
                     forward_host: false,
                     forward_port: false,
+                    tls: None,
                 })
                 .collect();
             tls::check_cert_expiry(&domains, &monitor_certs_dir, &loaded_expiry, false);
@@ -1495,6 +1622,213 @@ mod tests {
     #[test]
     fn normalize_domain_name_preserves_inner_dots() {
         assert_eq!(normalize_domain_name("a.b.c"), "a.b.c");
+    }
+
+    #[test]
+    fn normalize_domain_name_keeps_wildcard_prefix() {
+        assert_eq!(normalize_domain_name("*.Example.COM."), "*.example.com");
+    }
+
+    // --- validate_domain_pattern --------------------------------------------
+
+    #[test]
+    fn validate_domain_pattern_accepts_exact_and_wildcard() {
+        assert!(validate_domain_pattern("example.com").is_ok());
+        assert!(validate_domain_pattern("a-b.example.co.uk").is_ok());
+        assert!(validate_domain_pattern("*.example.com").is_ok());
+        assert!(validate_domain_pattern("*.eu.example.co.uk").is_ok());
+    }
+
+    #[test]
+    fn validate_domain_pattern_rejects_malformed_wildcards() {
+        // `*` must be a whole label, at the front.
+        assert!(validate_domain_pattern("*example.com").is_err());
+        assert!(validate_domain_pattern("a.*.com").is_err());
+        assert!(validate_domain_pattern("a.b*.com").is_err());
+        assert!(validate_domain_pattern("*").is_err());
+        // A one-label suffix would claim a whole TLD.
+        assert!(validate_domain_pattern("*.com").is_err());
+        assert!(validate_domain_pattern("*.").is_err());
+    }
+
+    #[test]
+    fn validate_domain_pattern_rejects_bad_labels() {
+        assert!(validate_domain_pattern("").is_err());
+        assert!(validate_domain_pattern("a..b").is_err());
+        assert!(validate_domain_pattern(".a").is_err());
+        assert!(validate_domain_pattern("a b.com").is_err());
+        assert!(validate_domain_pattern("a/b.com").is_err());
+    }
+
+    // --- lookup_domain (wildcard-aware routing-table resolution) ------------
+
+    fn backends_from(yaml: &str) -> HashMap<String, proxy::RouteConfig> {
+        build_backend_map(&Config::from_str(yaml).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn lookup_domain_prefers_exact_over_wildcard() {
+        let backends = backends_from(
+            r#"
+domains:
+  - name: "*.example.com"
+    locations:
+      - proxy_pass: "http://127.0.0.1:5000"
+  - name: app.example.com
+    locations:
+      - proxy_pass: "http://127.0.0.1:6000"
+"#,
+        );
+        assert_eq!(
+            lookup_domain(&backends, "app.example.com"),
+            Some("app.example.com")
+        );
+        assert_eq!(
+            lookup_domain(&backends, "other.example.com"),
+            Some("*.example.com")
+        );
+    }
+
+    #[test]
+    fn lookup_domain_picks_longest_wildcard_suffix() {
+        let backends = backends_from(
+            r#"
+domains:
+  - name: "*.example.com"
+    locations:
+      - proxy_pass: "http://127.0.0.1:5000"
+  - name: "*.eu.example.com"
+    locations:
+      - proxy_pass: "http://127.0.0.1:6000"
+"#,
+        );
+        assert_eq!(
+            lookup_domain(&backends, "a.eu.example.com"),
+            Some("*.eu.example.com")
+        );
+        assert_eq!(
+            lookup_domain(&backends, "a.us.example.com"),
+            Some("*.example.com")
+        );
+    }
+
+    #[test]
+    fn lookup_domain_rejects_wildcard_deeper_than_one_label() {
+        let backends = backends_from(
+            r#"
+domains:
+  - name: "*.example.com"
+    locations:
+      - proxy_pass: "http://127.0.0.1:5000"
+"#,
+        );
+        assert_eq!(lookup_domain(&backends, "a.b.example.com"), None);
+        assert_eq!(lookup_domain(&backends, "example.com"), None);
+        assert_eq!(lookup_domain(&backends, "unrelated.invalid"), None);
+    }
+
+    #[test]
+    fn lookup_domain_normalizes_case_and_trailing_dot() {
+        let backends = backends_from(
+            r#"
+domains:
+  - name: "*.Example.COM."
+    locations:
+      - proxy_pass: "http://127.0.0.1:5000"
+"#,
+        );
+        assert_eq!(
+            lookup_domain(&backends, "Shop.EXAMPLE.com."),
+            Some("*.example.com")
+        );
+    }
+
+    #[test]
+    fn config_from_str_parses_wildcard_tls_block() {
+        let yaml = r#"
+domains:
+  - name: "*.Example.COM."
+    tls:
+      min_version: "1.3"
+      alpn: ["http/1.1"]
+      client_auth: require
+      client_ca: /etc/cauterp/client-ca.pem
+    locations:
+      - proxy_pass: "http://127.0.0.1:5000"
+"#;
+        let cfg = Config::from_str(yaml).unwrap();
+        assert_eq!(cfg.domains[0].name, "*.example.com");
+        let tls = cfg.domains[0].tls.as_ref().expect("tls block parsed");
+        assert_eq!(tls.min_version.as_deref(), Some("1.3"));
+        assert_eq!(tls.alpn, Some(vec!["http/1.1".to_string()]));
+        assert_eq!(tls.client_auth, Some(crate::tls::ClientAuthMode::Require));
+    }
+
+    #[test]
+    fn config_from_str_rejects_duplicate_wildcard_patterns() {
+        let yaml = r#"
+domains:
+  - name: "*.example.com"
+    locations:
+      - proxy_pass: "http://127.0.0.1:5000"
+  - name: "*.Example.COM."
+    locations:
+      - proxy_pass: "http://127.0.0.1:6000"
+"#;
+        let err = Config::from_str(yaml).unwrap_err().to_string();
+        assert!(err.contains("duplicate domain entry"), "got: {err}");
+    }
+
+    #[test]
+    fn config_from_str_rejects_bad_tls_min_version() {
+        let yaml = r#"
+domains:
+  - name: example.local
+    tls:
+      min_version: "1.1"
+    locations:
+      - proxy_pass: "http://127.0.0.1:5000"
+"#;
+        let err = Config::from_str(yaml).unwrap_err().to_string();
+        assert!(err.contains("min_version"), "got: {err}");
+    }
+
+    #[test]
+    fn config_from_str_rejects_bad_tls_alpn() {
+        let yaml = r#"
+domains:
+  - name: example.local
+    tls:
+      alpn: ["h3"]
+    locations:
+      - proxy_pass: "http://127.0.0.1:5000"
+"#;
+        let err = Config::from_str(yaml).unwrap_err().to_string();
+        assert!(err.contains("alpn"), "got: {err}");
+    }
+
+    #[test]
+    fn config_from_str_rejects_client_auth_without_client_ca() {
+        let yaml = r#"
+domains:
+  - name: example.local
+    tls:
+      client_auth: require
+    locations:
+      - proxy_pass: "http://127.0.0.1:5000"
+"#;
+        let err = Config::from_str(yaml).unwrap_err().to_string();
+        assert!(err.contains("client_ca"), "got: {err}");
+    }
+
+    #[test]
+    fn config_from_str_rejects_wildcard_service_name() {
+        let yaml = r#"
+service:
+  name: "*.example.com"
+"#;
+        let err = Config::from_str(yaml).unwrap_err().to_string();
+        assert!(err.contains("must not contain `*`"), "got: {err}");
     }
 
     // --- normalize_path_prefix ---------------------------------------------
