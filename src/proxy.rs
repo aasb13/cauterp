@@ -199,6 +199,13 @@ pub struct Location {
     /// overwriting any value the backend set. See [`access`].
     #[serde(default)]
     pub add_header: Option<std::collections::BTreeMap<String, String>>,
+    /// Optional request rate limit (nginx's `limit_req`) applied after the
+    /// location matches: a token bucket refilled at `rps` with a `burst` depth,
+    /// counted per `key` (`ip`, `domain`, or `location`), rejecting with
+    /// `status` (429, or 503). Validated at config-load time into
+    /// [`ResolvedLocation::limit`]. See `docs/rate-limiting.md`.
+    #[serde(default)]
+    pub limit_req: Option<crate::ratelimit::LimitReq>,
 }
 
 /// nginx `return` directive: a bare status code, or a redirect (status +
@@ -239,6 +246,9 @@ pub struct ResolvedLocation {
     /// snapshot (to end the borrow before the backend await) and because the
     /// routing table is behind an `ArcSwap` already.
     pub access: Option<Arc<AccessControl>>,
+    /// The location's `limit_req`, validated at config-load time (`None` = no
+    /// rate limit on this location).
+    pub limit: Option<crate::ratelimit::RequestLimit>,
 }
 
 /// The resolved action for a matched location.
@@ -273,7 +283,9 @@ pub enum Action {
 ///   - the access-control directives resolve: CIDRs parse, the basic-auth
 ///     users file is readable and well formed, `add_header` names and values
 ///     are legal. This is where the users file is read, so every config load
-///     — including SIGHUP — re-reads it and a bad file fails the load.
+///     — including SIGHUP — re-reads it and a bad file fails the load;
+///   - `limit_req`, when present, has a positive rate, a burst of at least one
+///     request, and a supported rejection status (429 or 503).
 pub fn resolve_location(
     loc: &Location,
     normalized_path: &str,
@@ -345,7 +357,6 @@ pub fn resolve_location(
             return Err("location: must set either `proxy_pass`, `upstreams` or `return`".into());
         }
     };
-
     if matches!(action, Action::Return { .. })
         && (loc.strategy.is_some() || loc.retries.is_some() || loc.upstream_tls.is_some())
     {
@@ -355,6 +366,14 @@ pub fn resolve_location(
                 .into(),
         );
     }
+
+    // Validate the location's rate limit at load time rather than at request
+    // time: a config naming an unsupported status or a zero rate must fail
+    // loudly (including under `--validate`), not silently not limit.
+    let limit = match &loc.limit_req {
+        Some(req) => Some(req.resolve(&format!("location {normalized_path:?}"))?),
+        None => None,
+    };
 
     Ok(ResolvedLocation {
         path: normalized_path.to_string(),
@@ -367,6 +386,7 @@ pub fn resolve_location(
             &format!("location path {normalized_path:?}"),
         )?
         .map(Arc::new),
+        limit,
     })
 }
 
@@ -468,6 +488,12 @@ pub type DefaultRouteMap = Arc<ArcSwap<Option<RouteConfig>>>;
 /// same zero-downtime hot-reload reason. `None` = no reserved routes (everything
 /// is proxied / fail-closed).
 pub type ServiceMap = Arc<ArcSwap<Option<crate::ServiceConfig>>>;
+
+/// The live admission state (concurrency caps + rate buckets), behind
+/// [`ArcSwap`] for the same reason as [`BackendMap`]: SIGHUP rebuilds it from
+/// the new config and swaps it atomically. A reload therefore resets every
+/// counter — see `docs/rate-limiting.md`.
+pub type LimitMap = Arc<ArcSwap<crate::ratelimit::Limiter>>;
 
 /// Metadata for a proxied request, returned by `serve_inner` so the access log
 /// can record the resolved domain and the backend that was actually used.
@@ -1155,6 +1181,10 @@ pub struct ProxyService {
     /// Protects against slowloris on the request side and a slow/stuck
     /// backend on the response side. See [`Self::idle_timeout_body`].
     body_idle_timeout: Duration,
+    /// Admission control: the process-wide and per-IP concurrency caps plus the
+    /// per-IP and per-location rate buckets. `ArcSwap`-backed so a SIGHUP
+    /// reload rebuilds it (resetting every counter) with the routing table.
+    limits: LimitMap,
 }
 
 impl ProxyService {
@@ -1165,6 +1195,7 @@ impl ProxyService {
         client: BackendClient,
         backend_timeout: Duration,
         body_idle_timeout: Duration,
+        limits: LimitMap,
     ) -> Self {
         Self {
             backends,
@@ -1173,6 +1204,7 @@ impl ProxyService {
             client,
             backend_timeout,
             body_idle_timeout,
+            limits,
         }
     }
 
@@ -1293,6 +1325,26 @@ impl ProxyService {
         client: &BackendClient,
         mode: ClientMode,
     ) -> (Response, Option<AccessInfo>) {
+        // Admission control runs before anything else — before the SNI/authority
+        // comparison, before routing, before this request produces a single log
+        // line about itself — so a flood is stopped at the cheapest point: one
+        // semaphore try and, at most, one bucket lookup. Rejections carry the
+        // configured status (`Retry-After: 1`, empty body), return no
+        // `AccessInfo` so they never reach the access log (like the other early
+        // exits), and log one WARN from the limiter, which knows the bucket key
+        // and the limit.
+        //
+        // The guard holds the concurrency permits for as long as this function
+        // runs, and drops them on every exit path (444, routing rejection,
+        // backend error). It is deliberately not extended into streaming of the
+        // response body: that path belongs to `serve`, and a streaming response
+        // is bounded by `body_idle_timeout` instead.
+        let limits = self.limits.load();
+        let _admission = match limits.admit(client_ip(&req), Instant::now()) {
+            Ok(admission) => admission,
+            Err(rejection) => return (rejection, None),
+        };
+
         // SNI as negotiated by the TLS handshake. The acceptor stored the parsed
         // ClientHello into `SecureTransport` (see `with_store_client_hello` in
         // main.rs), which rama propagates onto the request's extensions.
@@ -1468,12 +1520,16 @@ impl ProxyService {
         // longest-matching path-prefix route, or its default backend. For a
         // host that matched no configured domain, the `default` catch-all's
         // routing config is used (with the same path-prefix semantics).
-        let route_cfg = match backends.get(&domain) {
-            Some(rc) => rc,
+        // `owner` names the config block the matched location belongs to (the
+        // configured domain, or the catch-all) — a `limit_req`'s buckets are
+        // namespaced by it, so two domains with the same path prefix never share
+        // a bucket, while the catch-all's locations do share theirs.
+        let (route_cfg, owner) = match backends.get(&domain) {
+            Some(rc) => (rc, domain.as_str()),
             None => match default.as_ref() {
                 // A `default` existed for the unmatched domain (guaranteed by
                 // the resolution match above); use it to preserve path-routing.
-                Some(rc) => rc,
+                Some(rc) => (rc, "<default>"),
                 // Defensive only: never panic.
                 None => {
                     tracing::warn!(%domain, "domain missing from backend map and no default route -> 444");
@@ -1486,11 +1542,24 @@ impl ProxyService {
         let forward_host = route_cfg.forward_host;
         let forward_port = route_cfg.forward_port;
         // Resolve the location for this path (longest matching prefix), then
+        // Resolve the location for this path (longest matching prefix), then
         // either answer directly (`return`) or forward to a member of its
         // upstream group. `select_location` borrows `route_cfg`; the group and
         // the access control are `Arc`-cloned out so the borrow ends before the
         // await below, keeping the future Send.
         let selected = route_cfg.select_location(&path);
+
+        // The location's own rate limit (`limit_req`), which can only be checked
+        // once the location is known. Same rejection shape as admission: the
+        // configured status, and no access-log entry.
+        if let Some(loc) = selected
+            && let Some(limit) = &loc.limit
+            && limits.check_request_at(limit, owner, &domain, &loc.path, peer_ip, Instant::now())
+                == crate::ratelimit::Decision::Reject
+        {
+            return (limit.rejection(), None);
+        }
+
         let access = selected.and_then(|loc| loc.access.clone());
 
         // Access control for the matched location: `allow`/`deny`, basic auth,
@@ -2294,6 +2363,14 @@ mod tests {
     /// Build a `RouteConfig` from `(path, proxy_pass)` pairs with forwarding
     /// off. Pairs must already be longest-first (the loader sorts; tests pass
     /// them sorted).
+    /// An admission state with no limits configured, for tests that only care
+    /// about routing/forwarding.
+    fn no_limits() -> LimitMap {
+        Arc::new(ArcSwap::from_pointee(crate::ratelimit::Limiter::new(
+            &crate::ratelimit::Limits::default(),
+        )))
+    }
+
     fn rc_proxy(pairs: &[(&str, &str)]) -> RouteConfig {
         RouteConfig {
             locations: pairs.iter().map(|(p, u)| loc_proxy(p, u)).collect(),
@@ -3113,6 +3190,7 @@ upstream_tls:
             build_backend_client(exec.clone()).expect("backend client"),
             Duration::from_secs(5),
             Duration::from_secs(60),
+            no_limits(),
         );
         let svc = upgrade_proxy_service(exec.clone(), proxy_svc.clone(), proxy_svc);
         let listener = TcpListener::bind_address("127.0.0.1:0", exec.clone())
@@ -3213,6 +3291,7 @@ upstream_tls:
             build_backend_client(exec.clone()).expect("backend client"),
             Duration::from_secs(5),
             Duration::from_secs(60),
+            no_limits(),
         );
         let svc = upgrade_proxy_service(exec.clone(), proxy_svc.clone(), proxy_svc);
         let listener = TcpListener::bind_address("127.0.0.1:0", exec.clone())
@@ -3310,6 +3389,7 @@ upstream_tls:
             build_backend_client(exec.clone()).expect("backend client"),
             Duration::from_secs(5),
             Duration::from_secs(60),
+            no_limits(),
         );
         let listener = TcpListener::bind_address("127.0.0.1:0", exec.clone())
             .await

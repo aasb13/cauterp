@@ -29,6 +29,7 @@ mod control;
 mod fingerprint;
 mod logging;
 mod proxy;
+mod ratelimit;
 mod tls;
 mod upstream;
 
@@ -238,6 +239,12 @@ struct Config {
     /// route). Absent = no reserved routes; everything is proxied/fail-closed.
     #[serde(default)]
     service: Option<ServiceConfig>,
+    /// Optional admission control: a process-wide concurrency cap, a per-client-IP
+    /// concurrency cap, and a per-client-IP request rate. Absent = no limits, the
+    /// historical behaviour. Locations may additionally carry their own
+    /// `limit_req` (see [`crate::proxy::Location`]).
+    #[serde(default)]
+    limits: Option<ratelimit::Limits>,
 }
 
 /// Resolve a host's raw [`proxy::Location`] list into the sorted, validated
@@ -515,6 +522,15 @@ impl Config {
             {
                 problems.extend(e.to_string().lines().map(str::to_string));
             }
+        }
+
+        // The optional `limits` section is validated here so a bad cap or rate
+        // fails config load (including `--validate`) instead of silently not
+        // limiting.
+        if let Some(limits) = &self.limits
+            && let Err(why) = limits.validate()
+        {
+            problems.push(format!("limits: {why}"));
         }
         if let Some(default) = &self.default
             && let Err(e) = build_route_config(
@@ -1594,6 +1610,15 @@ async fn main() -> Result<(), BoxError> {
     ));
     // The optional `service` reserved-domain config (`None` = no reserved routes).
     let service = Arc::new(ArcSwap::from_pointee(config.service.clone()));
+    // Admission control (concurrency caps + rate buckets). Built once here and
+    // rebuilt on SIGHUP, so a reload resets every counter — see
+    // `docs/rate-limiting.md`.
+    let limits = Arc::new(ArcSwap::from_pointee(ratelimit::Limiter::new(
+        config
+            .limits
+            .as_ref()
+            .unwrap_or(&ratelimit::Limits::default()),
+    )));
     let domain_names = Arc::new(ArcSwap::from_pointee(domain_names));
 
     tracing::info!(
@@ -1639,10 +1664,12 @@ async fn main() -> Result<(), BoxError> {
     let domain_names_for_reload = domain_names.clone();
     let default_route_for_reload = default_route.clone();
     let service_for_reload = service.clone();
+    let limits_for_reload = limits.clone();
     let backends_for_serve = backends.clone();
     let domain_names_for_serve = domain_names.clone();
     let default_route_for_serve = default_route.clone();
     let service_for_serve = service.clone();
+    let limits_for_serve = limits.clone();
 
     let tls_config = tls::build_server_config(cert_store);
 
@@ -1863,6 +1890,14 @@ async fn main() -> Result<(), BoxError> {
             domain_names_for_reload.store(Arc::new(new_domain_names));
             default_route_for_reload.store(Arc::new(new_default_route));
             service_for_reload.store(Arc::new(new_config.service.clone()));
+            // Rebuild the admission state from the new config: every bucket and
+            // per-IP concurrency slot starts fresh (a reload resets counters).
+            limits_for_reload.store(Arc::new(ratelimit::Limiter::new(
+                new_config
+                    .limits
+                    .as_ref()
+                    .unwrap_or(&ratelimit::Limits::default()),
+            )));
 
             tracing::info!(
                 domains = new_config.domains.len(),
@@ -1947,6 +1982,7 @@ async fn main() -> Result<(), BoxError> {
             backend_client,
             backend_timeout,
             body_idle_timeout,
+            limits_for_serve.clone(),
         );
         // Cap the request body size (a hard byte counter on the streamed
         // body, so chunked transfers are bounded too — not only requests
