@@ -1554,7 +1554,11 @@ impl ProxyService {
             None => (None, false),
         };
 
-        let domain = match (sni.as_deref(), host.as_deref()) {
+        // `domain` is the request's own host value (what the backend must see
+        // in `Host` and the access log records); `route_key` is the routing
+        // table's key for it, which differs when a wildcard pattern serves the
+        // host. Both come from this one resolution so they cannot disagree.
+        let (domain, route_key) = match (sni.as_deref(), host.as_deref()) {
             (Some(s), Some(h)) if s == h => {
                 // Reserved service domain: answered by the proxy itself.
                 if let Some(svc) = service_config
@@ -1569,8 +1573,13 @@ impl ProxyService {
                         access,
                     );
                 }
-                if backends.contains_key(s) {
-                    s.to_string()
+                // Exact name first, then the wildcard pattern with the longest
+                // suffix — the same precedence the TLS layer used to pick the
+                // certificate, so a wildcard host routes to the pattern's
+                // locations instead of falling through to 444. The resolved key
+                // (the configured pattern) is what indexes the routing table.
+                if let Some(matched) = crate::lookup_domain(&backends, s) {
+                    (s.to_string(), Some(matched.to_string()))
                 } else if reserve_default && let Some(svc) = service_config {
                     let (resp, access) = self.serve_reserved(&req, s, svc);
                     return (
@@ -1578,7 +1587,7 @@ impl ProxyService {
                         access,
                     );
                 } else if default.is_some() {
-                    s.to_string()
+                    (s.to_string(), None)
                 } else {
                     tracing::warn!(sni = ?sni, host = ?host, "domain not configured -> 444");
                     return self.reject(RejectReason::UnknownDomain, &method, started);
@@ -1598,8 +1607,13 @@ impl ProxyService {
                         access,
                     );
                 }
-                if backends.contains_key(s) {
-                    s.to_string()
+                // Exact name first, then the wildcard pattern with the longest
+                // suffix — the same precedence the TLS layer used to pick the
+                // certificate, so a wildcard host routes to the pattern's
+                // locations instead of falling through to 444. The resolved key
+                // (the configured pattern) is what indexes the routing table.
+                if let Some(matched) = crate::lookup_domain(&backends, s) {
+                    (s.to_string(), Some(matched.to_string()))
                 } else if reserve_default && let Some(svc) = service_config {
                     let (resp, access) = self.serve_reserved(&req, s, svc);
                     return (
@@ -1607,7 +1621,7 @@ impl ProxyService {
                         access,
                     );
                 } else if default.is_some() {
-                    s.to_string()
+                    (s.to_string(), None)
                 } else {
                     tracing::warn!(sni = ?sni, host = ?host, "domain not configured -> 444");
                     return self.reject(RejectReason::UnknownDomain, &method, started);
@@ -1666,14 +1680,19 @@ impl ProxyService {
         // host that matched no configured domain, the `default` catch-all's
         // routing config is used (with the same path-prefix semantics).
         // `owner` names the config block the matched location belongs to (the
-        // configured domain, or the catch-all) — a `limit_req`'s buckets are
-        // namespaced by it, so two domains with the same path prefix never share
-        // a bucket, while the catch-all's locations do share theirs. The
+        // configured domain pattern, or the catch-all) — a `limit_req`'s buckets
+        // are namespaced by it, so two domains with the same path prefix never
+        // share a bucket, while the catch-all's locations do share theirs. The
         // resolved config also carries the domain's metrics label slot: its own
         // for a configured domain, `(unmatched)` for a host served by the
         // `default` catch-all (which has no name of its own to report).
-        let (route_cfg, owner, metrics_domain) = match backends.get(&domain) {
-            Some(rc) => (rc, domain.as_str(), rc.metrics_index),
+        let (route_cfg, owner, metrics_domain) =
+            match route_key.as_deref().and_then(|key| backends.get(key)) {
+                Some(rc) => (
+                    rc,
+                    route_key.as_deref().unwrap_or(domain.as_str()),
+                    rc.metrics_index,
+                ),
             None => match default.as_ref() {
                 // A `default` existed for the unmatched domain (guaranteed by
                 // the resolution match above); use it to preserve path-routing.
