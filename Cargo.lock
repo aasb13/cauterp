@@ -347,6 +347,8 @@ dependencies = [
  "arc-swap",
  "clap",
  "flate2",
+ "mime_guess",
+ "percent-encoding",
  "pin-project-lite",
  "rama",
  "serde",

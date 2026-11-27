@@ -164,15 +164,14 @@ pub struct Location {
 /// matches wins — and the shapes are disjoint by their required fields: `body`
 /// plus a `status` only in [`Return::Body`], `content_type` alone only in
 /// [`Return::ContentTypeOnly`], `location` only in [`Return::Redirect`], `body`
-/// alone only in [`Return::BodyOnly`]. The last two exist purely so the
-/// half-written forms fail with a sentence that says what is missing, instead
-/// of serde's "data did not match any variant".
+/// alone only in [`Return::BodyOnly`]. `ContentTypeOnly` and `BodyOnly` exist
+/// purely so a half-written form fails with a sentence that says what is
+/// missing, instead of serde's "data did not match any variant".
 #[derive(Debug, Clone, Deserialize)]
 #[serde(untagged)]
 pub enum Return {
     /// `return: { status: 200, body: "ok\n", content_type: "text/plain" }` —
-    /// respond with this status and body (nested `location`/`body` tables stay
-    /// unambiguous because the required keys differ).
+    /// respond with this status and body.
     Body {
         status: u16,
         body: String,
