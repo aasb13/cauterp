@@ -30,6 +30,7 @@ mod fingerprint;
 mod logging;
 mod proxy;
 mod tls;
+mod upstream;
 
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
