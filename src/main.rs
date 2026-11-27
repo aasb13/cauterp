@@ -1039,27 +1039,29 @@ fn render_validation(
     );
 
     let mut errors: Vec<String> = Vec::new();
-    // One pass over every configured cert (plus the reserved service domain's),
-    // reading and parsing the chain and key exactly as startup would.
-    let expiry = match tls::build_cert_maps(&config.domains, certs_dir, config.service.as_ref()) {
-        Ok((_, expiry)) => Some(expiry),
-        Err(e) => {
-            errors.push(format!("certificates: {e}"));
-            None
-        }
-    };
+    let mut loaded = 0usize;
 
+    // Each host's certificate is loaded through the same `CertStore::load` the
+    // serving path uses, but one host at a time: that way a broken cert is
+    // reported against its own domain and every other cert is still checked, so
+    // one `--validate` run lists every unreadable or unparsable cert rather than
+    // stopping at the first.
     for (i, d) in config.domains.iter().enumerate() {
         let _ = writeln!(out);
         let _ = writeln!(out, "{}", d.name);
         let cert = resolve_cert_file(d.cert_path.as_deref(), certs_dir, &d.name, "fullchain.pem");
         let _ = writeln!(out, "  cert: {}", cert.display());
-        match expiry.as_ref().and_then(|e| e.get(&d.name)) {
-            Some(not_after) => {
-                let _ = writeln!(out, "  expires: {}", describe_expiry(not_after));
+        match tls::CertStore::load(std::slice::from_ref(d), certs_dir, None, None) {
+            Ok(store) => {
+                loaded += 1;
+                let mut expiry = store.loaded_expiry_snapshot();
+                if let Some(not_after) = expiry.remove(&d.name) {
+                    let _ = writeln!(out, "  expires: {}", describe_expiry(&not_after));
+                }
             }
-            None => {
-                let _ = writeln!(out, "  expires: not loaded");
+            Err(e) => {
+                let _ = writeln!(out, "  expires: NOT LOADED");
+                errors.push(format!("{}: {e}", d.name));
             }
         }
         if let Ok(route) = build_route_config(
@@ -1077,12 +1079,14 @@ fn render_validation(
     if let Some(default) = &config.default {
         let _ = writeln!(out);
         let _ = writeln!(out, "default (catch-all)");
-        match tls::build_default_cert_config(Some(default), certs_dir) {
-            Ok((_, Some((path, not_after)))) => {
-                let _ = writeln!(out, "  cert: {}", path.display());
-                let _ = writeln!(out, "  expires: {}", describe_expiry(&not_after));
+        match tls::CertStore::load(&[], certs_dir, Some(default), None) {
+            Ok(store) => {
+                loaded += 1;
+                if let Some((path, not_after)) = store.default_expiry.load().as_ref() {
+                    let _ = writeln!(out, "  cert: {}", path.display());
+                    let _ = writeln!(out, "  expires: {}", describe_expiry(not_after));
+                }
             }
-            Ok((_, None)) => {}
             Err(e) => {
                 let cert = resolve_cert_file(
                     default.cert_path.as_deref(),
@@ -1091,6 +1095,7 @@ fn render_validation(
                     "fullchain.pem",
                 );
                 let _ = writeln!(out, "  cert: {}", cert.display());
+                let _ = writeln!(out, "  expires: NOT LOADED");
                 errors.push(format!("default certificate: {e}"));
             }
         }
@@ -1111,22 +1116,30 @@ fn render_validation(
             "fullchain.pem",
         );
         let _ = writeln!(out, "  cert: {}", cert.display());
-        match expiry.as_ref().and_then(|e| e.get(name)) {
-            Some(not_after) => {
-                let _ = writeln!(out, "  expires: {}", describe_expiry(not_after));
+        match tls::CertStore::load(&[], certs_dir, None, Some(service)) {
+            Ok(store) => {
+                loaded += 1;
+                let mut expiry = store.loaded_expiry_snapshot();
+                if let Some(not_after) = expiry.remove(name) {
+                    let _ = writeln!(out, "  expires: {}", describe_expiry(&not_after));
+                }
             }
-            None => {
-                let _ = writeln!(out, "  expires: not loaded");
+            Err(e) => {
+                let _ = writeln!(out, "  expires: NOT LOADED");
+                errors.push(format!("service domain {name}: {e}"));
             }
         }
     }
 
     let _ = writeln!(out);
     if errors.is_empty() {
-        let loaded = expiry.as_ref().map(|e| e.len()).unwrap_or(0);
         let _ = writeln!(out, "OK: config valid, {loaded} certificate(s) loaded");
     } else {
-        let _ = writeln!(out, "FAILED: {} problem(s) with certificates", errors.len());
+        let _ = writeln!(
+            out,
+            "FAILED: {} certificate(s) failed to load",
+            errors.len()
+        );
     }
     errors
 }
@@ -2861,6 +2874,7 @@ domains:
         let err = Config::from_str(yaml).unwrap_err().to_string();
         assert!(err.contains("non-empty `location`"), "got: {err}");
     }
+
     // --- closed schema: a typo is a startup error ---------------------------
 
     /// Assert the error carries the `config.yaml:<line>:<column>: ` prefix that
