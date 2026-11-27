@@ -760,8 +760,11 @@ impl DynamicConfigProvider for CertStore {
                 // the resolved key indexes the map. A wildcard hit still serves
                 // only this one handshake — the SNI is never rewritten and never
                 // compared against a pattern anywhere else.
-                Some(sni) => match matched_pattern(&configs, sni) {
-                    Some(key) => Ok(configs[key].clone()),
+                Some(sni) => match matched_pattern(&configs, sni)
+                    .and_then(|key| configs.get(key))
+                    .cloned()
+                {
+                    Some(cfg) => Ok(cfg),
                     None => match default.as_ref() {
                         Some(cfg) => {
                             tracing::info!(
