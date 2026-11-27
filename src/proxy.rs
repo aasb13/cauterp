@@ -162,10 +162,11 @@ pub struct Location {
 ///
 /// The variants are ordered for `#[serde(untagged)]` — the first shape that
 /// matches wins — and the shapes are disjoint by their required fields: `body`
-/// only appears in [`Return::Body`], `content_type` alone only in
-/// [`Return::ContentTypeOnly`], `location` only in [`Return::Redirect`].
-/// `ContentTypeOnly` exists purely so `content_type` without a `body` fails with
-/// a sentence that says so, instead of serde's "data did not match any variant".
+/// plus a `status` only in [`Return::Body`], `content_type` alone only in
+/// [`Return::ContentTypeOnly`], `location` only in [`Return::Redirect`], `body`
+/// alone only in [`Return::BodyOnly`]. The last two exist purely so the
+/// half-written forms fail with a sentence that says what is missing, instead
+/// of serde's "data did not match any variant".
 #[derive(Debug, Clone, Deserialize)]
 #[serde(untagged)]
 pub enum Return {
@@ -184,6 +185,9 @@ pub enum Return {
     /// `return: { status: 301, location: "https://..." }` — respond with
     /// this status and a `Location` header (a redirect).
     Redirect { status: u16, location: String },
+    /// `return: { body: "ok" }` — rejected in [`resolve_location`]: a body
+    /// needs a status to be sent with.
+    BodyOnly { body: String },
     /// `return: 404` — respond with this status and an empty body.
     Status(u16),
 }
@@ -332,6 +336,9 @@ pub fn resolve_location(
                 return Err(
                     "location return: `content_type` describes a body; set `body` as well".into(),
                 );
+            }
+            Return::BodyOnly { .. } => {
+                return Err("location return: a `body` needs a `status` to be sent with".into());
             }
             Return::Redirect { status, location } => {
                 validate_status(*status)?;
@@ -2281,6 +2288,13 @@ mod tests {
         );
         let err = resolve_location(&loc, "/x").unwrap_err().to_string();
         assert!(err.contains("content_type"), "{err}");
+    }
+
+    #[test]
+    fn resolve_location_rejects_a_body_without_a_status() {
+        let loc = raw_location("/x", None, Some(Return::BodyOnly { body: "ok".into() }));
+        let err = resolve_location(&loc, "/x").unwrap_err().to_string();
+        assert!(err.contains("status"), "{err}");
     }
 
     #[test]
