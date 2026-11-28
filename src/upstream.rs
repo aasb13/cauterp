@@ -734,10 +734,12 @@ impl UpstreamGroup {
 /// the config tests call with no runtime to spawn on.
 ///
 /// The loop holds a [`Weak`] on purpose. A generation ends when a SIGHUP swaps
-/// the routing map, which drops the only strong reference; the failed upgrade is
-/// then the whole mechanism that stops the old generation's probes. A
-/// cancellation token would need a registry of live tokens plus a cancel on
-/// every swap to say what ownership already says.
+/// the routing map, which drops the map's reference to its groups (a request
+/// still serving the old snapshot keeps one alive for its own lifetime, and the
+/// loop ends when the last reference goes). The failed upgrade is then the whole
+/// mechanism that stops the old generation's probes; a cancellation token would
+/// need a registry of live tokens plus a cancel on every swap to say what
+/// ownership already says.
 pub fn spawn_probe(exec: &Executor, shared: BackendClient, group: &Arc<UpstreamGroup>) {
     let Some(spec) = group.probe_spec().cloned() else {
         return;

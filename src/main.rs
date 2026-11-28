@@ -2472,8 +2472,9 @@ async fn main() -> Result<(), BoxError> {
             metrics::record_config_reload(true);
 
             // Start the new generation's probe loops. The previous ones end on
-            // their own: the swap above dropped the only strong reference to
-            // their groups, so their `Weak` no longer upgrades.
+            // their own: the swap above dropped the map's reference to their
+            // groups, so a `Weak` upgrades again only while a request still
+            // holds the old snapshot — and never to a member of the new config.
             let _ = probe_tx_for_reload.send(new_probe_groups);
 
             tracing::info!(
