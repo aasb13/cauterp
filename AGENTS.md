@@ -6,65 +6,148 @@ fail-closed TLS-terminating reverse proxy built on the
 
 ## Config schema (nginx-style `locations`)
 
-The config schema was rewritten in commit `1b6f981` ("Remove deepseek slop")
-from a `backend`/`[[domains.routes]]`/`[domains.backend_tls]` schema to an
-**nginx-style `locations` schema**; the file format is YAML (`config.yaml`,
-parsed with `serde_norway`). The README, `config.yaml`, and
-`DEFAULT_CONFIG` constant now all reflect the current schema. If you change the
-schema, update **all four**: the `DomainConfig`/`DefaultConfig`/`ServiceConfig`
-structs in `src/main.rs`, the `DEFAULT_CONFIG` constant, the committed
-`config.yaml`, **and** the README.
+The schema is the nginx-shaped `locations` one introduced in commit `1b6f981`
+(replacing `backend` / `[[domains.routes]]` / `[domains.backend_tls]`). The file
+is YAML (`config.yaml`, parsed with `serde_norway`). `config.yaml` in the repo
+root is the **annotated canonical reference**: it documents every section, its
+defaults and the reason each knob exists. Read it before this list.
+
+If you change the schema, update **all four places together**: the config
+structs (`Config`/`DomainConfig`/`DefaultConfig`/`ServiceConfig` in
+`src/main.rs`, plus `proxy::Location`, `upstream::UpstreamTls`,
+`tls::DomainTlsConfig`, `ratelimit::Limits`/`LimitReq`,
+`access::BasicAuthConfig` in their feature modules), the `DEFAULT_CONFIG`
+constant in `src/main.rs`, the committed `config.yaml`, and the README.
 
 ```yaml
+trusted_proxies: ["127.0.0.1/32"]          # optional: believe X-Forwarded-For from these peers
+limits:                                    # optional admission control, counted in in-flight requests
+  max_connections: 5000
+  connections_per_ip: 200
+  rate: { rps: 100, burst: 200 }
+
 domains:
-  - name: example.local
-    locations:
-      - proxy_pass: "http://127.0.0.1:8080"   # or "https://host:port" for TLS
-        # path defaults to "/" when omitted
-      # OR a direct answer:
-      #   return: 404                                    # bare status, empty body
-      #   return: { status: 301, location: "https://elsewhere/" }   # redirect
-
   - name: app.example.com
-    forward_host: true                        # opt-in X-Forwarded-Host
-    forward_port: true                        # opt-in X-Forwarded-Port (=443)
+    forward_host: true                     # opt-in X-Forwarded-Host
+    forward_port: true                     # opt-in X-Forwarded-Port (=443)
+    error_page: { "404": /srv/www/404.html }   # status -> absolute file
+    tls:                                   # per-domain TLS policy
+      min_version: "1.2"                   # or "1.3"
+      alpn: ["h2", "http/1.1"]
+      client_auth: require                 # none | request | require
+      client_ca: /etc/cauterp/client-ca.pem
     locations:
-      - path: /api                            # segment-boundary prefix match
-        proxy_pass: "https://10.0.0.5:8443"
+      - path: /api                         # segment-boundary prefix; defaults to "/"
+        upstreams:                         # or `proxy_pass: "http://host:port"` for one member
+          - proxy_pass: "http://10.0.0.1:8080"
+            weight: 3
+          - proxy_pass: "https://10.0.0.2:8443"
+        strategy: round_robin              # round_robin | least_conn | ip_hash
+        retries: 1                         # 0..=5, replayable requests only
+        upstream_tls:                      # applies to the https:// members
+          verify: true
+          trusted_ca: /etc/cauterp/ca.pem
+          server_name: backend.internal
+          client_cert: /etc/cauterp/client.pem
+          client_key: /etc/cauterp/client.key
       - path: /admin
-        return: 403
+        return: 403                        # or { status: 301, location: ... }
+                                           # or { status: 200, body: ..., content_type: ... }
+      - path: /static
+        root: /srv/www/site                # root + index/spa/autoindex
 
-default:                                      # optional catch-all host
+default:                                   # optional catch-all host
   locations:
     - proxy_pass: "http://127.0.0.1:9999"
 
-service:                                      # optional reserved domain (proxy answers itself)
+service:                                   # optional reserved domain (proxy answers itself)
   name: service.local
   reserve_default: false
+  metrics: true
+  metrics_path: /metrics
+  health_path: /health
 ```
 
 Key points about the current schema:
 
-- **No `backend` field.** A domain with no `locations` is valid but
-  answers `404` for every path (like nginx with no `location` block).
-- **No `routes` / `path_prefix`.** Use an entry under `locations` with
-  `path` (defaults to `/`).
-- **No upstream-TLS sub-table.** Upstream TLS is selected purely by
-  the `proxy_pass` URL scheme (`https://`). The old `verify`/`trusted_ca`/
-  `server_name`/`client_cert`/`client_key` knobs were **removed entirely** — all
-  `https://` backends now use `TlsClientConfig::default_http()` (system roots,
-  verification on, no mTLS, no SNI override). If you need to re-add any of those
-  knobs, the place is `build_backend_client` in `src/proxy.rs:485`.
-- **No `#[serde(deny_unknown_fields)]`** on config structs. This means typos in
-  config keys are silently ignored — be aware when debugging "my config has no
-  effect" reports.
+- **The schema is closed.** The top level, each `domains` entry, `default`,
+  `service`, a `locations` entry and its `return` carry
+  `#[serde(deny_unknown_fields)]`, so a typo such as `proxy_pas` is a startup
+  error naming the field, its line and the accepted alternatives — not a
+  silently ignored key (see `docs/config.md`). Validation collects every problem
+  in one pass, each prefixed with the entry it is about
+  (`domains[2] "app.example.com": locations[1]: ...`), because a config is fixed
+  in one edit, not one restart per mistake.
+- **Exactly one action per location**: `proxy_pass` (one backend), `upstreams`
+  (a group), `return` (a direct answer) or `root` (static files). Any other
+  combination, and any of `strategy`/`retries`/`upstream_tls` on a non-upstream
+  location, is a config error.
+- **Path matching** is a segment-boundary prefix match, longest wins: `/api`
+  matches `/api` and `/api/...` but not `/api-v2`. A path matching no location
+  answers `404`. Request paths are forwarded unchanged — no rewrite, no regex,
+  no query-string routing.
+- **Upstream balancing**: `weight` shares the round-robin cycle; `strategy` is
+  `round_robin` (default), `least_conn` or `ip_hash`; `retries` (`upstream::MAX_RETRIES`
+  = 5) retries a transport failure on a different member, but only for an
+  idempotent request whose body is complete — a POST is never replayed. Three
+  consecutive transport failures park a member for 1s, doubling to 30s; one
+  success resets it, and a fully parked group still serves its least-failed
+  member. A stale pooled connection is replayed once regardless of `retries`.
+- **`upstream_tls`** applies to `https://` members only, and every field is
+  optional: verification is on against the system roots by default,
+  `trusted_ca` adds anchors (additive), `server_name` overrides the SNI and
+  certificate name, and `client_cert`/`client_key` (which must be set together)
+  enable mTLS. A table with no `https` member, or `trusted_ca` beside
+  `verify: false`, is a config error.
+- **Per-location access control**: `allow`/`deny` (CIDRs or `all`),
+  `basic_auth` (`realm` + `users_file`), `max_body_bytes` (413 above the cap;
+  `0` rejects any declared body), `add_header` (overwrites backend values,
+  framing headers rejected). It applies to `return` and `root` locations too.
+  Validation order is allow/deny, then basic auth, then the body cap.
+- **Per-location `limit_req`**: a token bucket with `rps`/`burst`, keyed by `ip`
+  (default), `domain` or `location`, rejecting with `status` 429 (default) or
+  503 and `Retry-After: 1`.
+- **Static files**: `root` (must be absolute), `index` (default
+  `["index.html"]`), `spa` (serve the index for an unmatched path), `autoindex`
+  (HTML listing); the last three are valid only beside a `root`.
+- **Per-domain `error_page`**: status → absolute file, for locally produced
+  404s and upstream `500`/`502`/`503`/`504`; a backend's own 4xx is never
+  replaced. The `default` catch-all's table parses but is not applied today —
+  set it on a `domains` entry.
+- **Per-domain `tls`**: `min_version` (`"1.2"` default, or `"1.3"`), `alpn`
+  (only `h2` and `http/1.1`, in preference order), `client_auth`
+  (`none`/`request`/`require`) and `client_ca` (required exactly when
+  `client_auth` is not `none`). The `default` catch-all and the reserved
+  `service` domain have no `tls` block and always use the process default.
+- **`trusted_proxies`** (top level): CIDRs whose `X-Forwarded-For` chain is
+  believed. The chain is walked right-to-left to the first address outside the
+  list, and *that* address is what `allow`/`deny` match. Without it the TCP peer
+  (or the PROXY-protocol source) is the client and a client-supplied
+  `X-Forwarded-For` is ignored.
+- **`limits`** (top level): `max_connections` (in-flight requests,
+  process-wide), `connections_per_ip`, and `rate` (one bucket per client IP)
+  applied before routing, so an unknown host and a direct answer are limited
+  too. An over-limit request is rejected with 503 immediately, never queued.
+- **`default`** is the opt-in catch-all: its certificate terminates unmatched
+  (or absent) SNI and its locations serve those requests. Omit it and unknown
+  SNI keeps failing closed at the handshake.
+- **`service`** reserves a domain the proxy answers itself, with no backend:
+  `/metrics` (Prometheus text), `/health` (`200 ok`), `/status` (JSON) and a
+  hello page at `/`; anything else there is 404 and a non-GET on a configured
+  path is 405. `metrics: false` turns off `/metrics` and `/status` but leaves
+  `/health`; `metrics_path`/`health_path` may move, but not to `/` or
+  `/status`. `reserve_default: true` also serves the no-domain route from the
+  same handlers. `name` needs a certificate like any host and must not also
+  appear under `domains`.
+- **No `backend`, `routes` or `path_prefix`.** A domain with no `locations` is
+  valid and answers `404` for every path, like nginx with no `location` block.
 
 ## Build / test / run
 
 ```sh
 cargo build                              # debug build
 cargo build --release                    # release (LTO, single codegen unit, stripped)
-cargo test                               # all unit tests (in src/main.rs and src/proxy.rs)
+cargo test                               # all unit tests (the `#[cfg(test)]` blocks in src/*.rs)
 cargo test -- --test-threads=1           # if any test has ordering sensitivity
 cargo fmt --all -- --check               # formatting check (edition pinned in .rustfmt.toml)
 cargo clippy --all-targets               # lints (CI runs -D warnings, so keep it clean)
@@ -95,79 +178,156 @@ cargo run --release
 ```
 
 You must generate certs first (`certs/<domain>/{fullchain,privkey}.pem`) — see
-README "Generating self-signed certs". The `certs/` dir is gitignored.
+the README's "Certificates" section. The `certs/` dir is gitignored.
 
 ## Module layout
 
 ```
-src/main.rs         Config structs + parse/validate/normalize, CLI (clap),
-                    listeners (:443 TLS, :80 redirect), graceful shutdown,
-                    SIGHUP hot-reload, cert-expiry monitor, FingerprintService
-                    wiring. Most tests live here (config parsing/validation).
-src/tls.rs          CertStore: load per-domain certs, SNI resolution,
-                    fail-closed handshake (DynamicConfigProvider), cert-expiry
-                    checking. ArcSwap-backed for hot-reload.
-src/proxy.rs        ProxyService: Host/SNI enforcement, request forwarding,
-                    nginx-style location matching, X-Forwarded-* handling,
+src/main.rs         Config structs + parse/validate/normalize, the closed-schema
+                    error reporting and `--dump-config`, CLI (clap), listeners
+                    (:443 TLS, :80 redirect), graceful shutdown, SIGHUP
+                    hot-reload, cert-expiry monitor, and the wiring of every
+                    module below. Config parsing/validation tests.
+src/tls.rs          CertStore: per-domain cert loading and validation, SNI
+                    resolution (exact name, then longest wildcard suffix),
+                    per-domain TLS policy, fail-closed handshake
+                    (DynamicConfigProvider), cert-expiry checking.
+                    ArcSwap-backed for hot-reload.
+src/proxy.rs        ProxyService: Host/SNI enforcement, nginx-style location
+                    matching, access control, `return`/`root` answers, upstream
+                    member selection with retries, X-Forwarded-* handling,
                     HTTP-upgrade tunneling, access-log context, 444/502/504
-                    responses. Location/RouteConfig/Action types + their tests.
+                    responses. Location/Return/Action types, resolve_location,
+                    RouteConfig::select_location.
+src/upstream.rs     UpstreamGroup: weighted round robin, least_conn and ip_hash
+                    selection, passive-health parking, the retry budget, and the
+                    per-group upstream_tls client. Selection is a pure decision
+                    over the group state with the clock injected.
+src/access.rs       Per-location allow/deny, basic auth (constant-time digests),
+                    max_body_bytes, add_header, and real_client_ip — the
+                    trusted_proxies X-Forwarded-For walk, published to the whole
+                    request path by TrustedProxiesService.
+src/ratelimit.rs    Limiter: process-wide and per-IP concurrency caps plus the
+                    token buckets behind `limits.rate` and a location's
+                    `limit_req`, kept in bounded shards.
+src/files.rs        `root` locations: traversal-safe resolution under the root,
+                    index/spa/autoindex, conditional and range responses, and the
+                    `error_page` bodies.
+src/metrics.rs      Process-wide atomic counters with bounded label cardinality,
+                    the Prometheus exposition at /metrics and the /status JSON.
+src/control.rs      The Unix control socket: one command line per connection,
+                    one reply line, dispatch still a placeholder.
 src/fingerprint.rs  JA3/JA4/PeetPrint extraction from ClientHello + logging.
                     Single public function: log_fingerprint.
 src/logging.rs      tracing subscriber init, daily-rotating access.log +
-                    error.log, gzip archival of old logs.
+                    error.log (text/json/combined), gzip archival and retention.
 ```
 
 ## Architecture and control flow
 
-The port-443 service stack (documented in the `src/main.rs` module doc):
+The port-443 service stack, outermost first (the composition is in the `:443`
+task in `src/main.rs`):
 
 ```
 TcpListener(:443)
-  -> PeekTlsClientHelloService     // parse ClientHello for every connection
-       -> FingerprintService       // log JA3/JA4/PeetPrint + SNI + source IP
-            -> [HaProxyLayer]      // PROXY-protocol parsing (opt-in)
-                 -> TlsAcceptorLayer   // terminate TLS; fail-closed on bad SNI
-                      -> HttpServer
-                           -> BodyLimitLayer + TimeoutBody
-                                -> UpgradeLayer (HttpUpgradeMatcher)
-                                     -> ProxyService   // Host/SNI check + forward
+  -> [HaProxyLayer]                  // PROXY protocol, opt-in; outside the peeker
+       -> PeekTlsClientHelloService  // parse ClientHello for every connection
+            -> FingerprintService    // log JA3/JA4/PeetPrint + SNI + source IP
+                 -> ConsumeErrLayer + TlsAcceptorLayer  // terminate TLS, fail closed
+                      -> HttpServer::auto
+                           -> TrustedProxiesService    // publish the trusted_proxies list
+                                -> UpgradeLayer        // HTTP upgrade -> raw byte tunnel
+                                     -> BodyLimitLayer // request-body cap
+                                          -> ProxyService   // everything below
 ```
+
+Two ordering facts are easy to get wrong and both matter: the PROXY-protocol
+layer sits *outside* the TLS peeker because the header arrives before the
+ClientHello, and `TrustedProxiesService` sits outside the upgrade layer so a
+handshake that the tunnel re-enters the proxy with still carries the trusted
+list. `ConsumeErrLayer` downgrades TLS-acceptor errors to WARN because for a
+fail-closed proxy a rejected handshake is an expected adversarial outcome, not a
+daemon fault.
 
 Port 80 is a plain-HTTP 301 redirect to `https://` (same host, path, query).
 
-### Request routing (`ProxyService::serve_inner`, `src/proxy.rs:893`)
+The control socket (`--control-socket`, default `/run/cauterp/control.sock`,
+empty disables) is a separate Unix-socket listener: one command line per
+connection, one reply line, dispatch still a placeholder that answers
+`ERR unknown command`. It exists so the admin channel is filesystem-gated from
+the start — never network, never TLS.
 
-1. Resolve the request host (authority) → canonical lowercase, strip trailing
-   `.` via `normalize_domain_name`.
-2. Look up the host in the `backends` map (`HashMap<domain, RouteConfig>`). If
-   not found, consult the `default` catch-all route, then the `service`
-   reserved-domain / `reserve_default` path. No match ⇒ `444` (close, empty
-   body).
-3. Anti-smuggling invariant: if SNI and HTTP `Host`/authority are both present
-   and **disagree**, respond `444` — even for the catch-all and service domains.
-4. `RouteConfig::select_location` picks the **longest matching** `path` prefix
-   (segment-boundary match: `/api` matches `/api` and `/api/...` but **not**
-   `/api-v2`). No match ⇒ `404`.
-5. The matched location's `Action` is either `Proxy` (forward to backend) or
-   `Return` (respond directly with a status + optional redirect `Location`).
+### Request path (`ProxyService::serve_inner` → `serve_inner_with`)
+
+1. **Admission control** (`ratelimit::Limiter`) runs first, before the SNI/authority
+   comparison, routing or any log line about the request: the process-wide and
+   per-IP in-flight permits plus the global per-IP token bucket. A rejection is
+   the configured status with an empty body and no access-log entry, so a flood
+   is stopped at the cheapest possible point.
+2. **SNI** comes from the parsed ClientHello rama stored in `SecureTransport`;
+   the **request authority** is the URI authority when present (h2 `:authority`,
+   h1 absolute-form), else the `Host:` header, both canonicalized through
+   `normalize_domain_name`. Authority carried in two places at once and
+   disagreeing is already malformed (RFC 7230 §5.4, RFC 9113) and answers `444`
+   rather than a guess.
+3. **Anti-smuggling invariant**: if SNI and authority are both present and
+   **disagree**, respond `444` — even for the catch-all and service domains.
+4. **Destination** resolution, in precedence order: the reserved `service`
+   domain (the proxy answers it itself), an exact or wildcard configured domain,
+   the reserved `reserve_default` route, the `default` catch-all; no match ⇒
+   `444` (close, empty body). Rejections log a WARN and produce no access line.
+5. `RouteConfig::select_location` picks the **longest matching** `path` prefix
+   (segment-boundary: `/api` matches `/api` and `/api/...` but **not**
+   `/api-v2`). No match ⇒ `404`, passed through the domain's `error_page` table.
+6. The location's own **`limit_req`** is checked here (the bucket key needs the
+   matched location), then **access control** — `allow`/`deny`, basic auth,
+   `max_body_bytes` — before anything is forwarded and before
+   `strip_forwarded_headers`, because `real_client_ip` still needs the
+   client-supplied `X-Forwarded-For` chain. A denial is a bare `403`/`401`/`413`.
+7. The matched `Action` runs: `Return` (status, redirect or body), `Files`
+   (`crate::files::serve` under the location's root, with `spa`/`autoindex`),
+   or `Proxy`. A proxy request selects a member of the upstream group
+   (`UpstreamGroup::select` — weight, strategy, parked members, and the failing
+   members already tried), rewrites the URI to that member's authority, forwards
+   through the group's pooled client, retries per the group's budget, and maps
+   upstream `500`/`502`/`503`/`504` through `error_page`.
+8. **Access logging** covers proxied requests only, written when the response
+   body finishes (`CountingBody`). A `444`, an admission or access rejection, a
+   `return`, a static response and a service endpoint answer all leave the
+   access log alone and appear as WARN/INFO lines instead.
+
+The reserved service domain's own handlers are `serve_reserved`: `GET /health`,
+`GET /metrics` and `GET /status` (with `metrics_path`/`health_path`
+configurable), the hello page at `/`, `404` elsewhere and `405` for a non-GET on
+a configured endpoint.
 
 ### Fail-closed TLS (`src/tls.rs`, `CertStore::get_config`)
 
 A TLS ClientHello with no SNI, or an SNI with no matching cert on disk, aborts
 the handshake — **no certificate is presented**, no default cert is sent. This
 is the core security property. The `default` config section opts *into* a
-catch-all cert instead. JA3/JA4/PeetPrint are logged for **every** connection,
-including rejected handshakes.
+catch-all cert instead. `client_auth: require` is the third abort path: no
+valid client certificate and the handshake ends before any HTTP request exists.
+JA3/JA4/PeetPrint are logged for **every** connection, including rejected
+handshakes.
 
 ### Hot-reload (SIGHUP)
 
-`SIGHUP` (or `systemctl reload cauterp`) re-reads `config.yaml` + every cert/key
-from disk and atomically swaps the in-memory maps via `ArcSwap`. The reload is
-**all-or-nothing**: if config parse OR any cert load fails, nothing is swapped
-and the old config/certs keep serving. This logic is in the SIGHUP handler in
-`src/main.rs` (around the `signal` block after the server spawn). CLI-arg
-settings (listen addresses, log dir, certs dir, proxy-protocol mode, log format,
-shutdown grace) are **not** hot-reloadable — they require a restart.
+`SIGHUP` (or `systemctl reload cauterp`) re-reads `config.yaml`, every cert/key
+and the basic-auth users files, then atomically swaps the in-memory snapshots
+via `ArcSwap`: routing, TLS policies and certs, the `limits` limiter, the
+trusted-proxy list and the service config. The reload is **all-or-nothing**: if
+config parse, routing build or any cert load fails, nothing is swapped and the
+old config/certs keep serving; the failure names its stage (`config parse`,
+`routing build`, `cert load`) and path. The handler is in `src/main.rs` (the
+SIGHUP task next to the cert monitor). CLI-arg settings (listen addresses, log
+dir, certs dir, control socket, proxy-protocol mode, log format, log retention,
+timeouts, shutdown grace) are **not** hot-reloadable — they require a restart.
+
+A reload costs no interruption but resets every rate-limit bucket and every
+upstream group's balancing and health state, because both are rebuilt from the
+new config. That is the intended reading: state observed under the old config
+says nothing about the new one.
 
 A restart costs a short interruption whose length is the graceful drain
 (`--shutdown-grace-secs`, default 5s): the listener is closed for the whole
@@ -196,17 +356,21 @@ grace small; a restart with no long download in flight drains in milliseconds.
   (`forward_host`/`forward_port`, default false) and otherwise stripped.
 - **`proxy_pass` must be `http://host:port` or `https://host:port` only** — no
   path, no query (the request's own path is forwarded unchanged). A trailing `/`
-  on the authority is stripped; anything after it is a config error.
+  on the authority is stripped; anything after it is a config error. Every
+  `upstreams[].proxy_pass` member is parsed by the same `resolve_member`, so it
+  obeys exactly the same rules.
 - **Comments are doc-comments explaining *why*** (security rationale, rama
   quirks, nginx-equivalence notes). Match this style: prefer `///` prose over
   inline `//` what-comments. The codebase has a strong "document the reasoning,
   not the mechanics" convention.
-- **Backend HTTP client is shared and pooled.** `build_backend_client`
-  (`src/proxy.rs:485`) builds one `EasyHttpWebClient` with
+- **Backend HTTP client is shared and pooled.** `build_backend_client` builds
+  one `EasyHttpWebClient` with
   `try_with_default_connection_pool()` for the whole process; it is `Clone`
   (cheap, `Arc`-shared) and reused for the lifetime of the listener. This is the
   single most important throughput property — do not replace it with a
-  per-request client.
+  per-request client. A group that configures `upstream_tls` gets its own pool
+  (`UpstreamGroup::pooled_client`) because the client's TLS options differ; the
+  default group still clones the shared one.
 - **HTTP-upgrade tunneling is a raw byte tunnel**, not frame parsing. The
   `UpgradeLayer` + `HttpUpgradeMatcher` routes any h1 upgrade (`Connection:
   upgrade` + any `Upgrade` token, e.g. WebSocket, `DERP`,
@@ -219,21 +383,33 @@ grace small; a restart with no long download in flight drains in milliseconds.
 ## Testing approach
 
 - All tests are **unit tests** in `#[cfg(test)] mod tests` blocks at the bottom
-  of `src/main.rs` (config parse/validate/normalize) and `src/proxy.rs` (location
-  matching, header stripping, `CountingBody` byte counting). There is no
-  `tests/` integration directory and no test harness beyond `cargo test`.
+  of `src/main.rs` (config parse/validate/normalize), `src/proxy.rs` (location
+  matching, header stripping, `CountingBody` byte counting, the upgrade tunnel),
+  and the feature modules that own a decision worth pinning down:
+  `src/tls.rs` (wildcard/SNI resolution, TLS policy), `src/upstream.rs`
+  (balancing, parking, retry eligibility), `src/access.rs` (CIDR rules, the
+  forwarded-for walk, digest comparison), `src/ratelimit.rs` (refill and burst
+  arithmetic, eviction), `src/files.rs` (traversal rejection, conditionals,
+  ranges), `src/metrics.rs` (rendering) and `src/logging.rs` (formats, request
+  ids, rotation). There is no `tests/` integration directory and no test harness
+  beyond `cargo test`.
+- `src/control.rs` has no tests in this tree: the line-protocol framing and
+  dispatch tests are being added on a sibling branch that merges alongside this
+  one, so treat that module as covered by unit tests rather than by anything you
+  can run from here.
 - Config tests use `Config::from_str(r#"..."#)` with inline YAML — this is the
   pattern for any new config-validation test. Cover both the happy path and the
   rejection (assert `.is_err()` or `.unwrap_err()`).
 - Tests are otherwise **synchronous unit tests** — parsing, normalization,
-  routing selection, header manipulation — with one exception: the
-  upgrade-tunnel test in `src/proxy.rs` runs an `HttpServer` on an ephemeral
+  routing selection, balancing choice, header manipulation — with one exception:
+  the upgrade-tunnel test in `src/proxy.rs` runs an `HttpServer` on an ephemeral
   loopback port. The pooled-connection regression it guards (an upgraded
   backend connection being handed to the next request) cannot be observed
   synchronously. If you add a feature with runtime behavior, consider whether a
   synchronous unit test of the decision function is sufficient (the existing
-  code favors extracting pure logic into testable functions like
-  `resolve_location`, `select_location`, `prefix_matches`).
+  code favors extracting pure logic into testable functions, and passing the
+  clock in as a parameter: `resolve_location`, `select_location`,
+  `prefix_matches`, `UpstreamGroup::select`, `Limiter::admit`).
 
 ## Deployment notes
 
@@ -255,11 +431,18 @@ grace small; a restart with no long download in flight drains in milliseconds.
   `debian:bookworm-slim`, non-root `cauterp` user). Default internal ports
   8443/8080; `docker-compose.yml` maps host 443→8443, 80→8080.
   `docker compose kill -s SIGHUP` hot-reloads.
-- **Logging**: `access.log.YYYY-MM-DD` (one structured line per *proxied*
-  request, including 502s; 444s are not logged here) and `error.log.YYYY-MM-DD`
-  (WARN+). Both in `CAUTERP_LOG_DIR`. Old files gzipped by a background task.
-  `LOG_FORMAT=json` switches to structured JSON. Access lines also go to
-  stderr/journald under target `cauterp::access` (`logging.rs:33`).
+- **Logging**: `access.log.YYYY-MM-DD` (one line per *proxied* request, written
+  when the response body finishes, including 502s; a `444`, a rejection, a
+  `return`, a static response or a service-endpoint answer is logged at
+  WARN/INFO instead and leaves this file alone) and `error.log.YYYY-MM-DD`
+  (WARN+). Both in `CAUTERP_LOG_DIR`; a background task wakes hourly, gzips any
+  log file dated before today, and deletes archives past `--log-retain-days`
+  (default 14, `0` keeps them).
+  `--log-format`/`LOG_FORMAT` is `text`, `json` or `combined` (Apache/NCSA plus
+  `request_ms`, `upstream_ms`, `request_id`). Access lines also go to
+  stderr/journald under the `cauterp::access` target
+  (`logging::ACCESS_LOG_TARGET`), so `journalctl -u cauterp -g cauterp::access`
+  finds them.
 
 ## Working with an agent
 
