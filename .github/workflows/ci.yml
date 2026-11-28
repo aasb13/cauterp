@@ -32,6 +32,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # The installers are shell, so they are linted here rather than by a cargo
+      # target: `make check` stays runnable without shellcheck installed.
+      - name: Lint the shell scripts
+        run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends shellcheck
+          make lint-scripts
+
       # rama's aws-lc-rs provider vendors and compiles aws-lc from C: the
       # Dockerfile builder stage installs the same packages.
       - name: Install build dependencies
