@@ -85,8 +85,10 @@ behaviour working, and the failure is logged with its fingerprint.
 - **gzip or brotli compression.** Response bodies are forwarded as produced.
 - **ACME / Let's Encrypt issuance.** Certificates are provisioned and renewed
   outside cauterp; a renewal hook should send `SIGHUP`.
-- **An admin API or dashboard.** The control socket exists and answers an empty
-  command line with `OK` (a ping), but has no command dispatch yet.
+- **An admin API or dashboard.** The control socket speaks a one-line
+  request/reply protocol and answers `ping`, `help` and `version`, plus `OK` for
+  an empty command line (the liveness probe). No command changes daemon state
+  yet: no reload trigger, no stats, no drain.
 - **Metrics anywhere except the reserved domain**, and no per-path or
   per-client labels — cardinality is bounded by the config.
 - **Active upstream health checks.** Members are judged by real request
@@ -450,7 +452,7 @@ Modules:
 | `src/ratelimit.rs` | Concurrency caps and token buckets (`limits`, `limit_req`). |
 | `src/files.rs` | `root` locations, conditional and range requests, `error_page` files. |
 | `src/metrics.rs` | Metric registry, Prometheus exposition, `/status`. |
-| `src/control.rs` | Unix control socket (line protocol; ping only today). |
+| `src/control.rs` | Unix control socket: one-line request/reply framing, `ping`/`help`/`version`, no mutating command yet. |
 | `src/fingerprint.rs` | JA3/JA4/PeetPrint extraction and per-connection logging. |
 | `src/logging.rs` | Access/error logs, formats, rotation, gzip archival and retention. |
 
