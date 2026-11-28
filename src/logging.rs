@@ -35,6 +35,7 @@
 
 use std::fmt;
 use std::io;
+use std::io::IsTerminal;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -280,10 +281,15 @@ pub fn init_logging(
             // stderr / journald: INFO+ everything (incl. access), so access
             // lines reach journald. Target+level are shown (the fmt default) so
             // `journalctl -u cauterp -g cauterp::access` and `-g "WARN|ERROR"`
-            // both work.
+            // both work. Colour only when stderr really is a terminal:
+            // `tracing-subscriber` defaults to ANSI whenever `NO_COLOR` is
+            // unset, which would put escape codes around every field value and
+            // break `grep 'sni=None'`-style matching on a redirected
+            // stderr/journald capture.
             .with(
                 tracing_subscriber::fmt::layer()
                     .with_writer(std::io::stderr)
+                    .with_ansi(std::io::stderr().is_terminal())
                     .with_filter(stderr_env),
             )
             .init();
