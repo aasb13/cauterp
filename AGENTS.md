@@ -147,7 +147,7 @@ Key points about the current schema:
 ```sh
 cargo build                              # debug build
 cargo build --release                    # release (LTO, single codegen unit, stripped)
-cargo test                               # all unit tests (in src/main.rs and src/proxy.rs)
+cargo test                               # all unit tests (the `#[cfg(test)]` blocks in src/*.rs)
 cargo test -- --test-threads=1           # if any test has ordering sensitivity
 cargo fmt --all -- --check               # formatting check (edition pinned in .rustfmt.toml)
 cargo clippy --all-targets               # lints (CI runs -D warnings, so keep it clean)
@@ -355,17 +355,21 @@ grace small; a restart with no long download in flight drains in milliseconds.
   (`forward_host`/`forward_port`, default false) and otherwise stripped.
 - **`proxy_pass` must be `http://host:port` or `https://host:port` only** — no
   path, no query (the request's own path is forwarded unchanged). A trailing `/`
-  on the authority is stripped; anything after it is a config error.
+  on the authority is stripped; anything after it is a config error. Every
+  `upstreams[].proxy_pass` member is parsed by the same `resolve_member`, so it
+  obeys exactly the same rules.
 - **Comments are doc-comments explaining *why*** (security rationale, rama
   quirks, nginx-equivalence notes). Match this style: prefer `///` prose over
   inline `//` what-comments. The codebase has a strong "document the reasoning,
   not the mechanics" convention.
-- **Backend HTTP client is shared and pooled.** `build_backend_client`
-  (`src/proxy.rs:485`) builds one `EasyHttpWebClient` with
+- **Backend HTTP client is shared and pooled.** `build_backend_client` builds
+  one `EasyHttpWebClient` with
   `try_with_default_connection_pool()` for the whole process; it is `Clone`
   (cheap, `Arc`-shared) and reused for the lifetime of the listener. This is the
   single most important throughput property — do not replace it with a
-  per-request client.
+  per-request client. A group that configures `upstream_tls` gets its own pool
+  (`UpstreamGroup::pooled_client`) because the client's TLS options differ; the
+  default group still clones the shared one.
 - **HTTP-upgrade tunneling is a raw byte tunnel**, not frame parsing. The
   `UpgradeLayer` + `HttpUpgradeMatcher` routes any h1 upgrade (`Connection:
   upgrade` + any `Upgrade` token, e.g. WebSocket, `DERP`,
@@ -378,21 +382,33 @@ grace small; a restart with no long download in flight drains in milliseconds.
 ## Testing approach
 
 - All tests are **unit tests** in `#[cfg(test)] mod tests` blocks at the bottom
-  of `src/main.rs` (config parse/validate/normalize) and `src/proxy.rs` (location
-  matching, header stripping, `CountingBody` byte counting). There is no
-  `tests/` integration directory and no test harness beyond `cargo test`.
+  of `src/main.rs` (config parse/validate/normalize), `src/proxy.rs` (location
+  matching, header stripping, `CountingBody` byte counting, the upgrade tunnel),
+  and the feature modules that own a decision worth pinning down:
+  `src/tls.rs` (wildcard/SNI resolution, TLS policy), `src/upstream.rs`
+  (balancing, parking, retry eligibility), `src/access.rs` (CIDR rules, the
+  forwarded-for walk, digest comparison), `src/ratelimit.rs` (refill and burst
+  arithmetic, eviction), `src/files.rs` (traversal rejection, conditionals,
+  ranges), `src/metrics.rs` (rendering) and `src/logging.rs` (formats, request
+  ids, rotation). There is no `tests/` integration directory and no test harness
+  beyond `cargo test`.
+- `src/control.rs` has no tests in this tree: the line-protocol framing and
+  dispatch tests are being added on a sibling branch that merges alongside this
+  one, so treat that module as covered by unit tests rather than by anything you
+  can run from here.
 - Config tests use `Config::from_str(r#"..."#)` with inline YAML — this is the
   pattern for any new config-validation test. Cover both the happy path and the
   rejection (assert `.is_err()` or `.unwrap_err()`).
 - Tests are otherwise **synchronous unit tests** — parsing, normalization,
-  routing selection, header manipulation — with one exception: the
-  upgrade-tunnel test in `src/proxy.rs` runs an `HttpServer` on an ephemeral
+  routing selection, balancing choice, header manipulation — with one exception:
+  the upgrade-tunnel test in `src/proxy.rs` runs an `HttpServer` on an ephemeral
   loopback port. The pooled-connection regression it guards (an upgraded
   backend connection being handed to the next request) cannot be observed
   synchronously. If you add a feature with runtime behavior, consider whether a
   synchronous unit test of the decision function is sufficient (the existing
-  code favors extracting pure logic into testable functions like
-  `resolve_location`, `select_location`, `prefix_matches`).
+  code favors extracting pure logic into testable functions, and passing the
+  clock in as a parameter: `resolve_location`, `select_location`,
+  `prefix_matches`, `UpstreamGroup::select`, `Limiter::admit`).
 
 ## Deployment notes
 
@@ -414,11 +430,18 @@ grace small; a restart with no long download in flight drains in milliseconds.
   `debian:bookworm-slim`, non-root `cauterp` user). Default internal ports
   8443/8080; `docker-compose.yml` maps host 443→8443, 80→8080.
   `docker compose kill -s SIGHUP` hot-reloads.
-- **Logging**: `access.log.YYYY-MM-DD` (one structured line per *proxied*
-  request, including 502s; 444s are not logged here) and `error.log.YYYY-MM-DD`
-  (WARN+). Both in `CAUTERP_LOG_DIR`. Old files gzipped by a background task.
-  `LOG_FORMAT=json` switches to structured JSON. Access lines also go to
-  stderr/journald under target `cauterp::access` (`logging.rs:33`).
+- **Logging**: `access.log.YYYY-MM-DD` (one line per *proxied* request, written
+  when the response body finishes, including 502s; a `444`, a rejection, a
+  `return`, a static response or a service-endpoint answer is logged at
+  WARN/INFO instead and leaves this file alone) and `error.log.YYYY-MM-DD`
+  (WARN+). Both in `CAUTERP_LOG_DIR`; a background task wakes hourly, gzips any
+  log file dated before today, and deletes archives past `--log-retain-days`
+  (default 14, `0` keeps them).
+  `--log-format`/`LOG_FORMAT` is `text`, `json` or `combined` (Apache/NCSA plus
+  `request_ms`, `upstream_ms`, `request_id`). Access lines also go to
+  stderr/journald under the `cauterp::access` target
+  (`logging::ACCESS_LOG_TARGET`), so `journalctl -u cauterp -g cauterp::access`
+  finds them.
 
 ## Working with an agent
 
