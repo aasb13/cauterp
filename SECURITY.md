@@ -79,9 +79,9 @@ than a broken guarantee:
   `limits`, or a deployment with no certificates. These are the documented
   consequence of the configuration.
 - **Features that do not exist.** HTTP/3, response caching, compression, ACME,
-  `proxy_pass` path rewriting, regex or named locations, active health checks,
-  per-path metrics labels. The list is in the README; a missing feature is not
-  a vulnerability.
+  `proxy_pass` path rewriting, regex or named locations, health checks beyond
+  the plain HTTP `GET` of `health_check`, per-path metrics labels. The list is
+  in the README; a missing feature is not a vulnerability.
 - **The known caveats.** `444` is an HTTP-layer approximation, not nginx's
   silent close. `X-Forwarded-For` is single-hop and counts the connection peer,
   not a header chain. `444`s are error-log lines, and `return`, static-file and
