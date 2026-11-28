@@ -197,8 +197,8 @@ mod tests {
         assert_eq!(String::from_utf8(reply).unwrap(), "OK pong\n");
     }
 
-    #[test]
-    fn bind_leaves_the_socket_owner_only() {
+    #[tokio::test]
+    async fn bind_leaves_the_socket_owner_only() {
         let path = std::env::temp_dir().join(format!(
             "cauterp-control-{}-{}.sock",
             std::process::id(),
