@@ -16,10 +16,15 @@
 //!      are case-insensitive per RFC 1035; the trailing dot is an FQDN marker).
 //!   2. That domain must have a configured backend.
 //!
-//! If either fails, the connection is answered with HTTP `444` +
-//! `Connection: close` and an empty body, mirroring nginx's `return 444`
-//! behaviour (close, no error page, nothing identifying). See the README for
-//! the precise semantics and current limitations of this 444 approximation.
+//! If either fails, the connection is closed without answering, exactly like
+//! nginx's `return 444`: no status line, no headers, no body — zero HTTP bytes.
+//! The refusal is not something this service can express as a response (the
+//! HTTP server's service is infallible and its output is a `Response`), so it
+//! sets a connection-level write gate ([`SilentClose`]) and the transport
+//! underneath the HTTP stack, [`SilentCloseIo`], discards the response the stack
+//! produces and shuts the connection down. What a client observes is a closed
+//! connection: a TLS `close_notify` where the transport can carry one, then EOF.
+//! There is no error page and nothing identifying.
 //!
 //! On a match, the request URI is rewritten to point at one member of the
 //! location's upstream group and forwarded via rama's `EasyHttpWebClient`. The
@@ -37,6 +42,7 @@ use std::collections::HashMap;
 use std::convert::Infallible;
 use std::path::PathBuf;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -61,6 +67,7 @@ use rama::http::{
     Body, HeaderName, HeaderValue, Method, Request, Response, StatusCode, StreamingBody, Version,
     header,
 };
+use rama::io::Io;
 use rama::matcher::Matcher;
 use rama::net::forwarded::Forwarded;
 use rama::net::stream::SocketInfo;
@@ -82,6 +89,7 @@ use rama::{Layer, Service};
 
 use serde::Deserialize;
 use time::OffsetDateTime;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use crate::logging::{self, AccessLine};
 
@@ -1613,8 +1621,9 @@ impl ProxyService {
     /// Inner proxy logic: Host/SNI enforcement + path-prefix routing + forwarding
     /// to the backend. Returns the response plus access metadata when the request
     /// was actually proxied (reached a backend, including 502). Rejected requests
-    /// (444) return `(close_444(), None)` and are logged at WARN here rather than
-    /// producing an access-log entry.
+    /// (444) return `(refuse(req), None)` — a response the connection gate
+    /// discards — and are logged at WARN here rather than producing an
+    /// access-log entry.
     async fn serve_inner(&self, req: Request) -> (Response, Option<AccessInfo>) {
         self.serve_inner_with(req, &self.client, ClientMode::Pooled)
             .await
@@ -1719,7 +1728,7 @@ impl ProxyService {
                     header_host = %h,
                     "authority/host mismatch -> 444",
                 );
-                return self.reject(RejectReason::SniHostMismatch, &method, started);
+                return self.reject(&req, RejectReason::SniHostMismatch, &method, started);
             }
             (Some(u), None) => Some(u),
             (None, Some(h)) => Some(h),
@@ -1796,7 +1805,7 @@ impl ProxyService {
                         host = ?host,
                         "domain not configured -> 444",
                     );
-                    return self.reject(RejectReason::UnknownDomain, &method, started);
+                    return self.reject(&req, RejectReason::UnknownDomain, &method, started);
                 }
             }
             (Some(_), Some(_)) => {
@@ -1806,7 +1815,7 @@ impl ProxyService {
                     host = ?host,
                     "host/sni mismatch -> 444",
                 );
-                return self.reject(RejectReason::SniHostMismatch, &method, started);
+                return self.reject(&req, RejectReason::SniHostMismatch, &method, started);
             }
             (Some(s), None) | (None, Some(s)) => {
                 if let Some(svc) = service_config
@@ -1840,7 +1849,7 @@ impl ProxyService {
                         host = ?host,
                         "domain not configured -> 444",
                     );
-                    return self.reject(RejectReason::UnknownDomain, &method, started);
+                    return self.reject(&req, RejectReason::UnknownDomain, &method, started);
                 }
             }
             (None, None) => {
@@ -1848,7 +1857,7 @@ impl ProxyService {
                     request_id = %request_id_of(&req),
                     "no SNI and no request authority -> 444",
                 );
-                return self.reject(RejectReason::NoSni, &method, started);
+                return self.reject(&req, RejectReason::NoSni, &method, started);
             }
         };
 
@@ -1923,7 +1932,7 @@ impl ProxyService {
                             %domain,
                             "domain missing from backend map and no default route -> 444",
                         );
-                        return self.reject(RejectReason::UnknownDomain, &method, started);
+                        return self.reject(&req, RejectReason::UnknownDomain, &method, started);
                     }
                 },
             };
@@ -2589,16 +2598,19 @@ impl ProxyService {
     /// Everything refused this way is attributed to `(unmatched)`: a rejected
     /// request never reaches a backend, so charging it to a hostname the client
     /// merely *claimed* would let a scan of random `Host` values distort a
-    /// configured domain's numbers.
+    /// configured domain's numbers. The response built here is never written:
+    /// [`refuse`] trips the connection's write gate, so the client sees the
+    /// connection close instead of a status line.
     fn reject(
         &self,
+        req: &Request,
         reason: RejectReason,
         method: &Method,
         started: Instant,
     ) -> (Response, Option<AccessInfo>) {
         metrics::record_rejected(reason);
         (
-            self.finish(close_444(), metrics::UNMATCHED_INDEX, method, started, None),
+            self.finish(refuse(req), metrics::UNMATCHED_INDEX, method, started, None),
             None,
         )
     }
@@ -2716,19 +2728,192 @@ fn reserved_response() -> Response {
         .unwrap_or_else(|_| Response::new(Body::empty()))
 }
 
-/// nginx-style `return 444`: respond with status 444, `Connection: close`,
-/// and an empty body. No error page, nothing identifying.
+/// Refuse a request the way nginx's `return 444` does: the connection ends with
+/// no HTTP bytes at all, not with a placeholder status line.
 ///
-/// Note: this is an HTTP-layer approximation. nginx's 444 closes the TCP
-/// connection without writing anything at all (not even a status line). We send a
-/// 444 status line + an empty body and then close. See README for the caveat
-/// and how it could be made stricter.
+/// Tripping [`SilentClose`] is the whole mechanism. Nothing above the transport
+/// can withhold a response: the HTTP server's service is infallible and must
+/// produce one, and hyper buffers the response head only to flush it before it
+/// ends the connection. [`SilentCloseIo`] is below both, so it can discard the
+/// bytes and shut the transport down, leaving a client with a closed connection
+/// (a TLS `close_notify` where the transport can carry one, then EOF) and
+/// nothing to fingerprint.
+///
+/// The returned [`close_444()`] response is the fallback for a [`ProxyService`]
+/// composed without [`SilentCloseService`] — a unit test, or an embedder serving
+/// this service over its own transport: with no gate to trip the client gets the
+/// `444` status instead of a connection that never answers.
+fn refuse(req: &Request) -> Response {
+    if let Some(silent_close) = req.extensions().get_ref::<SilentClose>() {
+        silent_close.trip();
+    }
+    close_444()
+}
+
+/// The `444` response a refused request carries: `Connection: close` and an
+/// empty body, so it says nothing about the proxy or the host that was asked
+/// for.
+///
+/// Under [`SilentCloseIo`] this response is never written — the gate discards it
+/// and closes the connection — but it is still what the service returns, and a
+/// composition without the gate has to answer something rather than hang.
 fn close_444() -> Response {
     Response::builder()
         .status(StatusCode::from_u16(444).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR))
         .header(header::CONNECTION, "close")
         .body(Body::empty())
         .unwrap_or_else(|_| Response::new(Body::empty()))
+}
+
+/// Connection-level write gate for the `444` path: set by the proxy when it
+/// refuses a request, read by [`SilentCloseIo`] on every write.
+///
+/// A refusal has to stop bytes the HTTP stack has already committed to writing,
+/// which no service in that stack can do — hence an extension on the connection
+/// itself. [`SilentCloseIo`] inserts it on a fork of the connection's extension
+/// layer, and the HTTP stack copies that store onto every request as `Ingress`,
+/// so [`refuse`] can reach it from the request it is about to reject. The fork
+/// keeps one connection's refusal off every other connection's store.
+#[derive(Debug, Clone)]
+pub struct SilentClose(Arc<AtomicBool>);
+
+impl SilentClose {
+    fn trip(&self) {
+        // Release/Acquire rather than Relaxed: the flag is what tells the
+        // transport to stop writing, and a write that misses it is a response
+        // byte on the wire.
+        self.0.store(true, Ordering::Release);
+    }
+
+    fn tripped(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
+pin_project! {
+    /// The connection IO handed to the HTTP server, with [`SilentClose`] gating its writes.
+    ///
+    /// It wraps the stream the HTTP stack actually writes to, which in the `:443`
+    /// stack is the TLS-terminated one (see the composition in `main.rs`), so a
+    /// refusal's shutdown is a TLS `close_notify` and then the TCP close — not a
+    /// half-close that leaves a client waiting for a response.
+    pub struct SilentCloseIo<IO> {
+        #[pin]
+        inner: IO,
+        extensions: Extensions,
+        silent_close: SilentClose,
+    }
+}
+
+impl<IO: ExtensionsRef> SilentCloseIo<IO> {
+    fn new(inner: IO) -> Self {
+        // `fork()` reaches everything the connection already carries (`SecureTransport`,
+        // `SocketInfo`) through the parent chain while the gate lands on its own layer.
+        let extensions = inner.extensions().fork();
+        let silent_close = SilentClose(Arc::new(AtomicBool::new(false)));
+        extensions.insert(silent_close.clone());
+        Self {
+            inner,
+            extensions,
+            silent_close,
+        }
+    }
+}
+
+impl<IO: ExtensionsRef> ExtensionsRef for SilentCloseIo<IO> {
+    fn extensions(&self) -> &Extensions {
+        &self.extensions
+    }
+}
+
+impl<IO: AsyncRead> AsyncRead for SilentCloseIo<IO> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        self.project().inner.poll_read(cx, buf)
+    }
+}
+
+impl<IO: AsyncWrite> AsyncWrite for SilentCloseIo<IO> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let this = self.project();
+        if this.silent_close.tripped() {
+            // Claim the whole buffer as written: a short write or an error here
+            // sends hyper down its own failure path, which would write the head
+            // somewhere this gate does not cover.
+            return Poll::Ready(Ok(buf.len()));
+        }
+        this.inner.poll_write(cx, buf)
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        let this = self.project();
+        if this.silent_close.tripped() {
+            return Poll::Ready(Ok(bufs.iter().map(|b| b.len()).sum()));
+        }
+        this.inner.poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        let this = self.project();
+        if this.silent_close.tripped() {
+            // hyper's h1 dispatcher flushes the buffered response head before it
+            // ends a connection, so this is the call that would put the status
+            // line on the wire. Shut the transport down instead: the flush then
+            // completes only once the close is under way, and the client has its
+            // EOF rather than an open socket that never answers.
+            return this.inner.poll_shutdown(cx);
+        }
+        this.inner.poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        self.project().inner.poll_shutdown(cx)
+    }
+}
+
+/// Serves an HTTP service over a [`SilentCloseIo`], which is what turns a
+/// refused response into a connection that closes without a byte.
+///
+/// It wraps the service at the transport level rather than checking inside a
+/// service because a service in the HTTP stack cannot refuse to produce a
+/// response, and returning an error does not close the connection either.
+#[derive(Clone)]
+pub struct SilentCloseService<S> {
+    inner: S,
+}
+
+impl<S> SilentCloseService<S> {
+    pub fn new(inner: S) -> Self {
+        Self { inner }
+    }
+}
+
+impl<IO, S> Service<IO> for SilentCloseService<S>
+where
+    IO: Io + ExtensionsRef,
+    S: Service<SilentCloseIo<IO>>,
+{
+    type Output = S::Output;
+    type Error = S::Error;
+
+    async fn serve(&self, io: IO) -> Result<Self::Output, Self::Error> {
+        self.inner.serve(SilentCloseIo::new(io)).await
+    }
 }
 
 fn bad_gateway() -> Response {
@@ -4664,5 +4849,60 @@ upstream_tls:
         // A complete body is returned as-is (nothing to bound).
         let empty = crate::access::cap_body(Body::empty(), 8);
         assert!(empty.is_end_stream());
+    }
+
+    /// The point of the `444` path: the client gets nothing at all. Asserting on
+    /// the response object would prove nothing — that response is built and then
+    /// discarded by the connection gate — so the assertion is on the socket: a
+    /// status line on the wire here is the regression this test exists for.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn refusal_closes_the_connection_without_writing_a_byte() {
+        use rama::http::server::HttpServer;
+        use rama::service::service_fn;
+        use rama::tcp::server::TcpListener;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let exec = Executor::default();
+        // The proxy's own refusal helper behind a real HTTP server, so the gate
+        // under test is the one that ships rather than a re-implementation.
+        let http_svc =
+            HttpServer::auto(exec.clone()).service(service_fn(|req: Request| async move {
+                Ok::<_, Infallible>(refuse(&req))
+            }));
+        let listener = TcpListener::bind_address("127.0.0.1:0", exec)
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = listener.serve(SilentCloseService::new(http_svc)).await;
+        });
+
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+            .await
+            .unwrap();
+        let mut received = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), client.read_to_end(&mut received))
+            .await
+            .expect("the refused connection was never closed")
+            .unwrap();
+        assert!(
+            received.is_empty(),
+            "the client received {} bytes instead of a bare close: {:?}",
+            received.len(),
+            String::from_utf8_lossy(&received),
+        );
+    }
+
+    /// The gate is optional by design: a `ProxyService` served without
+    /// [`SilentCloseService`] (an embedder with its own transport) must still
+    /// answer the `444` status instead of holding the connection open.
+    #[test]
+    fn refusal_without_the_connection_gate_still_answers_444() {
+        let req = request_with(Method::GET, Version::HTTP_11, &[("host", "x")]);
+        let resp = refuse(&req);
+        assert_eq!(resp.status().as_u16(), 444);
+        assert_eq!(resp.headers().get(header::CONNECTION).unwrap(), "close");
     }
 }

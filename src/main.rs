@@ -2453,11 +2453,17 @@ async fn main() -> Result<(), BoxError> {
         // fail-closed case; this layer's WARN is the catch-all for any other
         // handshake error (e.g. a malformed ClientHello that fails before SNI
         // resolution).
+        //
+        // `SilentCloseService` goes *under* the acceptor, on the TLS-terminated
+        // stream: writes happen there, so a `444` has to be gated there. A gate
+        // above the acceptor would see the encrypted handshake stream and could
+        // only cut the connection; this one discards the response and still
+        // sends `close_notify`.
         let tls_and_http = (
             ConsumeErrLayer::trace_as_warning(),
             TlsAcceptorLayer::new(tls_config).with_store_client_hello(true),
         )
-            .into_layer(http_svc);
+            .into_layer(proxy::SilentCloseService::new(http_svc));
 
         // Fingerprint logging sits *between* the ClientHello peeker and the TLS
         // acceptor. At this point we have the parsed ClientHello (for JA3/JA4)
