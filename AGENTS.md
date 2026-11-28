@@ -178,7 +178,7 @@ cargo run --release
 ```
 
 You must generate certs first (`certs/<domain>/{fullchain,privkey}.pem`) — see
-README "Generating self-signed certs". The `certs/` dir is gitignored.
+the README's "Certificates" section. The `certs/` dir is gitignored.
 
 ## Module layout
 
@@ -267,7 +267,9 @@ the start — never network, never TLS.
 2. **SNI** comes from the parsed ClientHello rama stored in `SecureTransport`;
    the **request authority** is the URI authority when present (h2 `:authority`,
    h1 absolute-form), else the `Host:` header, both canonicalized through
-   `normalize_domain_name`.
+   `normalize_domain_name`. Authority carried in two places at once and
+   disagreeing is already malformed (RFC 7230 §5.4, RFC 9113) and answers `444`
+   rather than a guess.
 3. **Anti-smuggling invariant**: if SNI and authority are both present and
    **disagree**, respond `444` — even for the catch-all and service domains.
 4. **Destination** resolution, in precedence order: the reserved `service`
@@ -312,16 +314,15 @@ handshakes.
 ### Hot-reload (SIGHUP)
 
 `SIGHUP` (or `systemctl reload cauterp`) re-reads `config.yaml`, every cert/key
-and the basic-auth users files, then atomically swaps the in-memory maps via
-`ArcSwap` — routing, TLS policies, the `limits` limiter, the trusted-proxy list
-and the service config.
-The reload is **all-or-nothing**: if config parse, routing build or any cert load
-fails, nothing is swapped and the old config/certs keep serving; the failure
-names its stage (`config parse`, `routing build`, `cert load`) and path. The
-handler is in `src/main.rs` (the SIGHUP task next to the cert monitor).
-CLI-arg settings (listen addresses, log dir, certs dir, control socket,
-proxy-protocol mode, log format, log retention, timeouts, shutdown grace) are
-**not** hot-reloadable — they require a restart.
+and the basic-auth users files, then atomically swaps the in-memory snapshots
+via `ArcSwap`: routing, TLS policies and certs, the `limits` limiter, the
+trusted-proxy list and the service config. The reload is **all-or-nothing**: if
+config parse, routing build or any cert load fails, nothing is swapped and the
+old config/certs keep serving; the failure names its stage (`config parse`,
+`routing build`, `cert load`) and path. The handler is in `src/main.rs` (the
+SIGHUP task next to the cert monitor). CLI-arg settings (listen addresses, log
+dir, certs dir, control socket, proxy-protocol mode, log format, log retention,
+timeouts, shutdown grace) are **not** hot-reloadable — they require a restart.
 
 A reload costs no interruption but resets every rate-limit bucket and every
 upstream group's balancing and health state, because both are rebuilt from the
