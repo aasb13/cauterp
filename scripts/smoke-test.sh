@@ -178,6 +178,19 @@ wait_for_log() {
   done
   dump_log; fail "$name" "no log line matching /$pattern/"
 }
+# A successful reload acknowledges itself only in the log, and one that moves no
+# route has nothing else to observe, so wait for the handler's own line before
+# asserting the behaviour it brings.
+reload_count() { grep -cF 'hot-reloaded successfully' "$WORK/cauterp.log" || true; }
+reload() {
+  local before; before="$(reload_count)"
+  kill -HUP "$PROXY_PID" || fail reload "could not signal pid $PROXY_PID"
+  for _ in $(seq 1 100); do
+    [ "$(reload_count)" -gt "$before" ] && return 0
+    sleep 0.05
+  done
+  dump_log; fail reload "SIGHUP did not reload the config"
+}
 
 wait_until "$V/health" 200 || { dump_log; fail proxy "never answered $V/health"; }
 ok "proxy listening"
@@ -238,5 +251,26 @@ wait_until "$A/blocked" 403 || { dump_log; fail reload "/blocked did not answer 
 ok "reload picks up the new location"
 assert_body "reload keeps the return route" "direct-body" "$A/direct"
 assert_body "reload keeps the proxied route" "backend-one" "$A/"
+
+# The other half of all-or-nothing: a config that cannot even be parsed swaps
+# nothing. `max_connections` is a `usize`, so a string there fails at parse
+# (before any certificate is read) and the daemon must keep serving the config
+# it already has — no half-updated routing table, no exit.
+sed -i 's/^limits: .*/limits: { max_connections: "many" }/' "$CONFIG"
+kill -HUP "$PROXY_PID" || fail reload "could not signal pid $PROXY_PID"
+wait_for_log "a config that does not parse is refused" 'config reload failed'
+kill -0 "$PROXY_PID" 2>/dev/null || { dump_log; fail reload "the proxy exited on a bad config"; }
+ok "a parse failure leaves the daemon running"
+assert_body "failed reload keeps the proxied route" "backend-one" "$A/"
+assert_body "failed reload keeps the direct answer" "direct-body" "$A/direct"
+assert_status "failed reload keeps the location the last reload added" 403 "$A/blocked"
+assert_body "failed reload keeps the reserved domain" "ok" "$V/health"
+
+# The good config again, without the extra location: /blocked disappearing is
+# what proves the file on disk is once more the one being served.
+write_config "$CONFIG"
+reload
+assert_status "a good reload after a refused one drops the location" 404 "$A/blocked"
+assert_body "a good reload after a refused one keeps the proxied route" "backend-one" "$A/"
 
 printf 'smoke test passed\n'
