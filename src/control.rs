@@ -4,26 +4,33 @@
 //! commands on it. This is the foundation for a future admin API (status,
 //! stats, reload-trigger, graceful drain, etc.) that is reachable only by a
 //! local process with filesystem access to the socket path — never over the
-//! network, never over TLS.
+//! network, never over TLS. Every command here is read-only: none of them
+//! mutates daemon state, so a probe cannot turn into an outage.
 //!
-//! Today the listener accepts connections, reads a single command line, and
-//! responds with a fixed "not implemented" reply. The framing and accept loop
-//! are in place so subsequent work only needs to add command dispatch.
-//!
-//! Wire format (preliminary, intentionally minimal):
+//! Wire format:
 //!   - One command per connection.
 //!   - The command is a single line of UTF-8 text terminated by `\n` (a
 //!     trailing `\r` is stripped). Leading/trailing whitespace is trimmed.
 //!   - The reply is a single line of UTF-8 text terminated by `\n`, then the
-//!     connection is closed by the server.
-//!   - An empty command line is a no-op and gets an `OK` reply (useful as a
-//!     liveness/ping probe: `echo | socat - UNIX-CONNECT:...`).
-//!   - Unknown commands get `ERR unknown command`.
+//!     connection is closed by the server. A reply never contains an interior
+//!     newline, so a client reads one line and stops without guessing when the
+//!     server is done.
+//!   - The first word is `OK` or `ERR`, so a shell probe can tell success from
+//!     failure without parsing the rest of the line.
+//!
+//! Command vocabulary:
+//!   - empty command line -> `OK` (liveness/ping probe:
+//!     `echo | socat - UNIX-CONNECT:...`)
+//!   - `ping` -> `OK pong`
+//!   - `version` -> `OK cauterp <version>`, the version this binary was built
+//!     from (`CARGO_PKG_VERSION`)
+//!   - `help` -> `OK commands: ping, help, version`
+//!   - anything else -> `ERR unknown command`
 
 use std::path::Path;
 
 use rama::error::BoxError;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 
 /// Bind the control socket at `path`.
@@ -80,7 +87,11 @@ pub(super) async fn serve(listener: UnixListener) -> Result<(), BoxError> {
 
 /// Handle a single control connection: read one command line, dispatch it,
 /// write one reply line, then close.
-async fn handle_conn(stream: UnixStream) -> Result<(), BoxError> {
+///
+/// Generic over the stream so the request/reply framing can be tested against
+/// a `tokio::io::duplex` pair instead of a real socket; `Send` keeps the future
+/// spawnable, which is how a test drives the server half.
+async fn handle_conn<S: AsyncRead + AsyncWrite + Unpin + Send>(stream: S) -> Result<(), BoxError> {
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
     let n = reader.read_line(&mut line).await?;
@@ -100,16 +111,89 @@ async fn handle_conn(stream: UnixStream) -> Result<(), BoxError> {
 
 /// Dispatch a command to its reply. This is the seam future work extends.
 ///
-/// Today every non-empty command yields `ERR unknown command`; an empty
-/// command (bare newline / ping) yields `OK`. Keeping the dispatch in one
-/// function makes adding real commands a localized change.
+/// Replies are static strings because the vocabulary is closed and fixed: a
+/// reply can never echo client-supplied text back, so there is nothing for a
+/// local client to inject into another client's session on this socket.
 fn dispatch(cmd: &str) -> &'static str {
-    if cmd.is_empty() {
-        "OK"
-    } else {
-        // Placeholder: the command vocabulary is not defined yet. Log it so
-        // an operator poking the socket sees what arrived in the daemon log.
-        tracing::debug!(command = cmd, "control command (not implemented)");
-        "ERR unknown command"
+    match cmd {
+        "" => "OK",
+        "ping" => "OK pong",
+        "version" => concat!("OK cauterp ", env!("CARGO_PKG_VERSION")),
+        "help" => "OK commands: ping, help, version",
+        _ => {
+            // Log what arrived so an operator poking the socket can see the
+            // rejected command in the daemon log.
+            tracing::debug!(command = cmd, "control command (unknown)");
+            "ERR unknown command"
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, duplex};
+
+    #[test]
+    fn empty_command_is_the_liveness_probe() {
+        assert_eq!(dispatch(""), "OK");
+    }
+
+    #[test]
+    fn ping_answers_pong() {
+        assert_eq!(dispatch("ping"), "OK pong");
+    }
+
+    #[test]
+    fn version_reports_the_build_version() {
+        let reply = dispatch("version");
+        assert!(
+            reply.starts_with("OK cauterp "),
+            "unexpected reply: {reply}"
+        );
+        assert!(
+            reply.contains(env!("CARGO_PKG_VERSION")),
+            "reply omits the crate version: {reply}"
+        );
+    }
+
+    #[test]
+    fn help_lists_every_command() {
+        let reply = dispatch("help");
+        for cmd in ["ping", "help", "version"] {
+            assert!(reply.contains(cmd), "help omits `{cmd}`: {reply}");
+        }
+    }
+
+    #[test]
+    fn unknown_command_is_an_error() {
+        assert_eq!(dispatch("reload"), "ERR unknown command");
+    }
+
+    #[tokio::test]
+    async fn framing_trims_crlf_and_terminates_one_line() {
+        let (mut client, server) = duplex(64);
+        client.write_all(b"ping\r\n").await.unwrap();
+        let handled = tokio::spawn(handle_conn(server));
+        let mut reply = Vec::new();
+        // The server drops its half after replying, so this ends at EOF.
+        client.read_to_end(&mut reply).await.unwrap();
+        handled.await.unwrap().unwrap();
+        // Exactly one `\n` and no `\r`: the request's CRLF was trimmed and the
+        // reply carries a single terminator.
+        assert_eq!(String::from_utf8(reply).unwrap(), "OK pong\n");
+    }
+
+    #[tokio::test]
+    async fn eof_before_any_byte_gets_no_reply() {
+        let (client, server) = duplex(64);
+        let (mut client_read, mut client_write) = tokio::io::split(client);
+        // Close the write side without sending anything: the server sees the
+        // bare connect/close of a probe that writes nothing.
+        client_write.shutdown().await.unwrap();
+        handle_conn(server).await.unwrap();
+        let mut reply = Vec::new();
+        client_read.read_to_end(&mut reply).await.unwrap();
+        assert!(reply.is_empty(), "unexpected reply bytes: {reply:?}");
     }
 }
