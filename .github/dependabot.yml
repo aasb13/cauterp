@@ -1,0 +1,24 @@
+# Dependency updates for a proxy whose TLS termination is the security surface.
+#
+# A rama or rustls minor release has to be read before it is merged. rama is
+# pinned to the 0.3 series in Cargo.toml and its minor releases change APIs —
+# TLS termination, the ClientHello peek behind the fail-closed handshake and the
+# upgrade matcher all sit behind them — so a green CI run says the proxy still
+# compiles, not that its invariants still hold. Every build passes --locked
+# too, so an update is only real once Cargo.lock moves with it.
+#
+# One crate per pull request on purpose: a grouped rama + rustls + aws-lc bump
+# cannot be bisected, and it buries the TLS-relevant change among the noise.
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: "/"
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5

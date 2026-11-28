@@ -1,5 +1,7 @@
 # cauterp
 
+[![CI](https://github.com/aasb13/cauterp/actions/workflows/ci.yml/badge.svg)](https://github.com/aasb13/cauterp/actions/workflows/ci.yml)
+
 An SNI-aware, **fail-closed** TLS-terminating reverse proxy built on the
 [`rama`](https://ramaproxy.org/) framework (Rust, edition 2024). It replaces
 nginx on a public IP: it owns :443 and :80, picks a certificate from the SNI,
@@ -504,3 +506,6 @@ curl -v --resolve example.local:8080:127.0.0.1 http://example.local:8080/
 Each TLS connection produces one `tls clienthello fingerprint` line with
 source IP, SNI, resolved domain, JA3/JA4 and PeetPrint — including the failed
 handshakes.
+
+Contributions are welcome; [CONTRIBUTING.md](CONTRIBUTING.md) covers the toolchain,
+the checks a change has to pass, and the invariants it must not break.
