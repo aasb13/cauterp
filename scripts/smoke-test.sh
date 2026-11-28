@@ -237,6 +237,19 @@ case "$metrics" in
   *cauterp_requests_total*) ok "reserved domain /metrics" ;;
   *) fail metrics "$V/metrics does not mention cauterp_requests_total" ;;
 esac
+# /status is what a human or a probe reads instead of the exposition format, so
+# the shape is asserted too: a JSON content type and the three fields a
+# dashboard keys on, not just a 200.
+assert_status "reserved domain /status" 200 "$V/status"
+assert_header "reserved domain /status is JSON" "$V/status" "content-type: application/json"
+status_body="$(curl_https "$V/status")" || fail status "curl failed for $V/status"
+for field in version requests_total domains; do
+  case "$status_body" in
+    *"\"$field\""*) ;;
+    *) fail status "$V/status does not report $field: $status_body" ;;
+  esac
+done
+ok "reserved domain /status reports version, requests_total and domains"
 assert_status "Host/SNI disagreement is 444" 444 "$A/direct" --http1.1 -H "Host: other.test"
 
 # Fail-closed TLS, asserted at the handshake rather than inferred from the 444
