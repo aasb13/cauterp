@@ -43,8 +43,8 @@ never edited, and `--uninstall` removes only that drop-in.
 
 ## smoke-test.sh
 
-Needs only `bash`, `curl`, `openssl` and `python3`, and a binary that is already
-built — the script never builds.
+Needs only `bash`, `curl` (built with HTTP/2, which the ALPN check needs), `openssl`
+and `python3`, and a binary that is already built — the script never builds.
 
 ```sh
 make smoke                                            # release build + test
@@ -63,9 +63,24 @@ first failure: proxy passthrough of both backends, the plain-HTTP `301` to
 `https://` with the port dropped, `return 403`, `return` with a body, a `root`
 static file, traversal above the static root (`404`), `basic_auth` (`401` then
 `200`), `deny: ["all"]`, `limit_req` (`429` on the immediate second request),
-`/health` and `/metrics` on the reserved domain, `444` for a `Host` that
-disagrees with the SNI, and one `SIGHUP` reload that adds a route while the old
-ones keep serving.
+`/health`, `/metrics` and the `/status` JSON document on the reserved domain,
+and `444` for a `Host` that disagrees with the SNI.
+
+Fail-closed TLS is asserted at the handshake rather than inferred from that
+`444`: a ClientHello with no SNI and one naming an unknown host must both be
+aborted with no certificate presented, a configured name must complete, and each
+rejection must leave a `tls clienthello fingerprint` line carrying its `sni`
+and `domain=None`. Both halves of all-or-nothing reload are covered too: one
+`SIGHUP` adds a route while the old ones keep serving, and a config that does
+not even parse swaps nothing — the process stays up, every previous route still
+answers — before a good reload is proven to take effect again.
+
+The directives the README documents are then exercised end to end: `error_page`
+(a local `404` carrying the file's body, `Content-Type` from its extension),
+`add_header` on a proxied response and on a `413`, `max_body_bytes` (`413` over
+the cap), ALPN `h2` (`openssl s_client` reports `h2`, and a real h2 request
+reports `%{http_version}` 2), and the global `limits` bucket (`200` then `429`
+after a reload refills it, `200` again once the plain limits are restored).
 
 CI runs it as the `smoke` job (`make smoke`), against the release profile that
 ships. Run it by hand too after a change to TLS, routing, access control, rate
