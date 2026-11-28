@@ -64,6 +64,7 @@ printf 'backend-one' >"$WORK/backend1/index.html"
 printf 'backend-two' >"$WORK/backend2/two"
 printf 'static-ok' >"$WORK/site/hello.txt"
 printf '<html>index</html>' >"$WORK/site/index.html"
+printf 'app-404-page' >"$WORK/site/404.html"
 printf 'alice:{plain}s3cret\n' >"$WORK/users"
 # Every location needs an action, so the deny/limit locations answer 200 and
 # the directive under test decides whether a request gets that far.
@@ -74,8 +75,10 @@ write_config() {
 limits: { max_connections: 256, connections_per_ip: 64 }
 domains:
   - name: app.test
+    error_page: { "404": "$WORK/site/404.html" }
     locations:
       - { path: /, proxy_pass: "http://127.0.0.1:$PORT1" }
+      - { path: /gone, return: 404 }
       - { path: /two, proxy_pass: "http://127.0.0.1:$PORT2" }
       - { path: /forbidden, return: 403 }
       - { path: /direct, return: { status: 200, body: "direct-body\n", content_type: text/plain } }
@@ -130,6 +133,15 @@ assert_body() {
   local name=$1 want=$2 url=$3 got; shift 3
   got="$(curl_https "$@" "$url")" || fail "$name" "curl failed for $url"
   [ "$got" = "$want" ] || fail "$name" "expected '$want' from $url, got '$got'"
+  ok "$name"
+}
+# Header names are case-insensitive and the proxy's casing is its own, so the
+# match is on a lowercase prefix of the whole dumped header block.
+assert_header() {
+  local name=$1 url=$2 prefix=$3 headers; shift 3
+  headers="$(curl_https -D - -o /dev/null "$@" "$url")" || fail "$name" "curl failed for $url"
+  printf '%s\n' "$headers" | grep -qi -- "^$prefix" \
+    || fail "$name" "$url did not send a '$prefix' header: $headers"
   ok "$name"
 }
 # One handshake attempt, output (stdout and stderr merged) and exit status kept
@@ -272,5 +284,15 @@ write_config "$CONFIG"
 reload
 assert_status "a good reload after a refused one drops the location" 404 "$A/blocked"
 assert_body "a good reload after a refused one keeps the proxied route" "backend-one" "$A/"
+
+# --- directives the README documents, end to end ---------------------------
+# error_page replaces the body of a *local* 404 only. app.test's `/` location
+# proxies every other path, so a path it does not name is the backend's own 404
+# and keeping that page is the documented behaviour; the local 404 under test
+# comes from `return: 404`, which takes the same error-page path as a location
+# or static miss. The Content-Type follows the file's extension, not the status.
+assert_body "error_page body for a local 404" "app-404-page" "$A/gone"
+assert_header "error_page content type comes from the .html extension" \
+  "$A/gone" "content-type: text/html"
 
 printf 'smoke test passed\n'
