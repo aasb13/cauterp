@@ -27,6 +27,7 @@
 //!   - `help` -> `OK commands: ping, help, version`
 //!   - anything else -> `ERR unknown command`
 
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 use rama::error::BoxError;
@@ -38,8 +39,14 @@ use tokio::net::UnixListener;
 /// A stale socket file left over from a previous run (unclean shutdown) is
 /// unlinked before binding. If `path`'s parent directory does not exist it is
 /// created (mode 0755) so a default `/run/cauterp/control.sock` works without
-/// manual setup. The socket file is created with mode 0600 (owner-only) by
-/// `UnixListener::bind` on platforms that honour it.
+/// manual setup.
+///
+/// The socket is then restricted to its owner (mode 0600). `UnixListener::bind`
+/// does not take a mode and falls back to the process umask, which is 022 on a
+/// normal system — that leaves the socket world-connectable, so every local
+/// account could reach the admin channel the daemon otherwise keeps off the
+/// network. Root keeps access either way; a process that needs the socket runs
+/// as the service user.
 pub(super) fn bind(path: &Path) -> Result<UnixListener, BoxError> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -56,6 +63,12 @@ pub(super) fn bind(path: &Path) -> Result<UnixListener, BoxError> {
     }
     let listener = UnixListener::bind(path)
         .map_err(|e| format!("bind control socket {}: {e}", path.display()))?;
+    // Bind honours the umask, not a mode argument, so tighten the socket after
+    // it exists. The bind-to-chmod gap is one syscall wide and the socket only
+    // answers read-only commands, which is why an explicit chmod is preferred
+    // over juggling the process-wide umask around a bind.
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+        .map_err(|e| format!("restrict control socket {}: {e}", path.display()))?;
     tracing::info!(control_socket = %path.display(), "control socket listening");
     Ok(listener)
 }
@@ -182,6 +195,29 @@ mod tests {
         // Exactly one `\n` and no `\r`: the request's CRLF was trimmed and the
         // reply carries a single terminator.
         assert_eq!(String::from_utf8(reply).unwrap(), "OK pong\n");
+    }
+
+    #[test]
+    fn bind_leaves_the_socket_owner_only() {
+        let path = std::env::temp_dir().join(format!(
+            "cauterp-control-{}-{}.sock",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let listener = bind(&path).expect("bind control socket");
+        let mode = std::fs::metadata(&path)
+            .expect("stat the control socket")
+            .permissions()
+            .mode()
+            & 0o777;
+        drop(listener);
+        std::fs::remove_file(&path).ok();
+        // `bind` applies the umask, so without the explicit chmod this is 0755
+        // on a normal system and any local account can connect.
+        assert_eq!(mode, 0o600, "control socket is not owner-only");
     }
 
     #[tokio::test]
