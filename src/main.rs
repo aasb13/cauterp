@@ -285,6 +285,54 @@ impl Default for ServiceConfig {
     }
 }
 
+/// The optional `health_check` table of a location with `upstreams`: cauterp
+/// probes each member itself instead of waiting for real traffic to fail.
+///
+/// This is the safe direction for a proxy that would otherwise only learn a
+/// backend is gone from a client's failed request: a dead member keeps taking
+/// its share of the cycle until three real requests time out. A probe loop
+/// notices in `interval` seconds and parks the member before a client is sent
+/// there. It is opt-in because it is real traffic to the backend — every round
+/// is one `GET` per member, which a rate-limited or metered backend should not
+/// receive unless asked for.
+///
+/// The defaults are what an ordinary web backend wants: probe `/` every 5s,
+/// give a probe 2s, and take three failures to mean the member is down.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HealthCheckConfig {
+    /// Absolute path to request on every member. `/` by default; point it at a
+    /// cheap endpoint (`/healthz`) rather than the application itself.
+    #[serde(default = "default_probe_path")]
+    pub path: String,
+    /// Seconds between rounds (default 5). Also the length of a park a failed
+    /// probe writes, so a parked member is re-tested at the next round.
+    #[serde(default = "default_probe_interval")]
+    pub interval: u64,
+    /// Seconds one probe may take before it counts as a failure (default 2).
+    #[serde(default = "default_probe_timeout")]
+    pub timeout: u64,
+    /// Consecutive failed probes before the member is parked (default 3).
+    #[serde(default = "default_probe_unhealthy_after")]
+    pub unhealthy_after: u32,
+}
+
+fn default_probe_path() -> String {
+    "/".to_string()
+}
+
+fn default_probe_interval() -> u64 {
+    5
+}
+
+fn default_probe_timeout() -> u64 {
+    2
+}
+
+fn default_probe_unhealthy_after() -> u32 {
+    3
+}
+
 /// The full `config.yaml`.
 ///
 /// The schema is closed at every level: an unknown key anywhere fails the
@@ -460,6 +508,28 @@ fn build_default_route_config(config: &Config) -> Result<Option<proxy::RouteConf
         )?)),
         None => Ok(None),
     }
+}
+
+/// Every upstream group in one routing snapshot that asked to be probed.
+///
+/// Called at startup and after every successful reload to hand the probe
+/// supervisor a generation's groups. The loops it starts hold a `Weak` on their
+/// group, so the snapshot's own lifetime decides when they stop: a reload that
+/// swaps the map drops the old groups and their loops exit on their own, which
+/// is why this list never has to be cancelled or reconciled with the old one.
+fn probe_groups(
+    backends: &HashMap<String, proxy::RouteConfig>,
+    default_route: &Option<proxy::RouteConfig>,
+) -> Vec<Arc<upstream::UpstreamGroup>> {
+    backends
+        .values()
+        .chain(default_route.iter())
+        .flat_map(|route| route.locations.iter())
+        .filter_map(|location| match &location.action {
+            proxy::Action::Proxy { group } if group.probe_spec().is_some() => Some(group.clone()),
+            _ => None,
+        })
+        .collect()
 }
 
 impl Config {
@@ -1726,6 +1796,12 @@ const DEFAULT_CONFIG: &str = "\
 # failure on a different member, only for an idempotent request whose body is
 # complete. `upstream_tls` applies to https:// members.
 #
+# `health_check` (optional, only with `upstreams`) makes cauterp probe the
+# members itself instead of waiting for real requests to fail: every `interval`
+# seconds it sends one GET to `path` on each member and parks a member after
+# `unhealthy_after` consecutive failures. A passing probe brings it back on the
+# next round, where passive parking waits out a 1s..30s cooldown.
+#
 #   locations:
 #     - path: /
 #       upstreams:
@@ -1734,6 +1810,11 @@ const DEFAULT_CONFIG: &str = "\
 #         - proxy_pass: \"https://10.0.0.2:8443\"
 #       strategy: round_robin
 #       retries: 1
+#       health_check:
+#         path: /healthz            # default \"/\"
+#         interval: 5               # seconds between rounds
+#         timeout: 2                # seconds per probe
+#         unhealthy_after: 3        # consecutive failures before parking
 #       upstream_tls:
 #         verify: true
 #         trusted_ca: /etc/cauterp/ca.pem
@@ -2030,6 +2111,15 @@ async fn main() -> Result<(), BoxError> {
     let default_route = Arc::new(ArcSwap::from_pointee(
         build_default_route_config(&config).context("build default routing config")?,
     ));
+    // Groups with a `health_check`, and the channel that hands each config
+    // generation's list to the probe supervisor below. Unbounded because its
+    // depth is one message per config generation, not one per request.
+    let (probe_tx, mut probe_rx) =
+        tokio::sync::mpsc::unbounded_channel::<Vec<Arc<upstream::UpstreamGroup>>>();
+    let _ = probe_tx.send(probe_groups(
+        &backends.load_full(),
+        &default_route.load_full(),
+    ));
     // The optional `service` reserved-domain config (`None` = no reserved routes).
     let service = Arc::new(ArcSwap::from_pointee(config.service.clone()));
     // Admission control (concurrency caps + rate buckets). Built once here and
@@ -2087,6 +2177,7 @@ async fn main() -> Result<(), BoxError> {
     let default_route_for_reload = default_route.clone();
     let service_for_reload = service.clone();
     let limits_for_reload = limits.clone();
+    let probe_tx_for_reload = probe_tx.clone();
     let trusted_proxies = Arc::new(ArcSwap::from_pointee(access::TrustedProxies::new(
         config.trusted_proxies.clone(),
     )));
@@ -2160,6 +2251,55 @@ async fn main() -> Result<(), BoxError> {
             } else {
                 tracing::warn!("second interrupt signal received; forcing exit");
                 std::process::exit(130);
+            }
+        }
+    });
+
+    // --- Active upstream health probes ----------------------------------------
+    // One loop per group that configured a `health_check`, started from the list
+    // this task receives — the groups of a routing snapshot, at startup and
+    // after every successful reload. A loop holds a `Weak` on its group, so it
+    // ends by itself once a reload drops that generation; the channel carries
+    // generations, not requests, so it is unbounded by design.
+    //
+    // Runs on the listener's graceful executor: `spawn_cancellable_task` aborts
+    // a sleeping or in-flight probe at shutdown instead of letting it hold the
+    // drain, and waiting on the guard lets this task end at shutdown rather than
+    // sleeping through the whole grace window.
+    shutdown.spawn_task_fn(async move |guard| {
+        let exec = Executor::graceful(guard.clone());
+        // One pooled client for every probe loop, built on first use so a config
+        // with no `health_check` never pays for it. It is created here rather
+        // than borrowed from the :443 task because the routing map is built and
+        // reloaded outside that task's scope; a group with its own upstream TLS
+        // still probes through its own client (`pooled_client`), and the cost is
+        // one keepalive connection per member that request traffic never sees.
+        let mut client: Option<proxy::BackendClient> = None;
+        while let Some(groups) = tokio::select! {
+            batch = probe_rx.recv() => batch,
+            () = guard.cancelled() => None,
+        } {
+            if groups.is_empty() {
+                continue;
+            }
+            let probe_client = match client.clone() {
+                Some(client) => client,
+                None => match proxy::build_backend_client(exec.clone()) {
+                    Ok(built) => {
+                        client = Some(built.clone());
+                        built
+                    }
+                    Err(error) => {
+                        tracing::error!(
+                            error = %error,
+                            "cannot build the health-check client; upstream probes stay off",
+                        );
+                        continue;
+                    }
+                },
+            };
+            for group in &groups {
+                upstream::spawn_probe(&exec, probe_client.clone(), group);
             }
         }
     });
@@ -2292,6 +2432,11 @@ async fn main() -> Result<(), BoxError> {
                 }
             };
 
+            // The groups that need probing in the new generation. Collected
+            // before the swap below consumes the map and sent after it, so a new
+            // loop never runs beside one whose group is already gone.
+            let new_probe_groups = probe_groups(&new_backends, &new_default_route);
+
             // 4. All of the rebuilt pieces are consistent — swap them. The
             //    stores are not truly atomic (microseconds apart), but all are
             //    from the same config generation, so the brief mixed state is
@@ -2325,6 +2470,12 @@ async fn main() -> Result<(), BoxError> {
                 new_config.trusted_proxies.clone(),
             )));
             metrics::record_config_reload(true);
+
+            // Start the new generation's probe loops. The previous ones end on
+            // their own: the swap above dropped the map's reference to their
+            // groups, so a `Weak` upgrades again only while a request still
+            // holds the old snapshot — and never to a member of the new config.
+            let _ = probe_tx_for_reload.send(new_probe_groups);
 
             tracing::info!(
                 domains = new_config.domains.len(),
@@ -3060,6 +3211,152 @@ domains:
                 assert_eq!(group.authority(0), "10.0.0.5:8443");
             }
             other => panic!("expected Proxy, got {other:?}"),
+        }
+    }
+
+    // --- active health checks (`health_check` on an `upstreams` group) ------
+
+    /// The only action that needs a probe plan; `location[0]`'s group is it.
+    fn probed_group_from(yaml: &str) -> Arc<upstream::UpstreamGroup> {
+        let backends = backends_from(yaml);
+        let route = backends.values().next().expect("one domain");
+        match &route.locations[0].action {
+            proxy::Action::Proxy { group } => group.clone(),
+            other => panic!("expected Proxy, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn config_from_str_parses_health_check_on_an_upstream_group() {
+        let yaml = r#"
+domains:
+  - name: example.local
+    locations:
+      - path: /api
+        upstreams:
+          - proxy_pass: "http://10.0.0.1:8080"
+          - proxy_pass: "https://10.0.0.2:8443"
+        health_check:
+          path: /healthz
+          interval: 10
+          timeout: 1
+          unhealthy_after: 5
+"#;
+        let group = probed_group_from(yaml);
+        let spec = group.probe_spec().expect("a probe plan");
+        assert_eq!(spec.path, "/healthz");
+        assert_eq!(spec.interval, Duration::from_secs(10));
+        assert_eq!(spec.timeout, Duration::from_secs(1));
+        assert_eq!(spec.unhealthy_after, 5);
+    }
+
+    /// A bare `health_check: {}` gets the documented defaults, and a location
+    /// without one keeps the passive-only behaviour.
+    #[test]
+    fn config_from_str_defaults_a_bare_health_check() {
+        let yaml = r#"
+domains:
+  - name: example.local
+    locations:
+      - upstreams:
+          - proxy_pass: "http://10.0.0.1:8080"
+        health_check: {}
+      - path: /plain
+        upstreams:
+          - proxy_pass: "http://10.0.0.1:8080"
+"#;
+        let backends = backends_from(yaml);
+        let route = &backends["example.local"];
+        // Longer paths sort first, so `/plain` (no table) precedes `/`.
+        let proxy::Action::Proxy { group } = &route.locations[0].action else {
+            panic!("expected Proxy");
+        };
+        assert!(group.probe_spec().is_none(), "no table means no probes");
+
+        let proxy::Action::Proxy { group } = &route.locations[1].action else {
+            panic!("expected Proxy");
+        };
+        let spec = group.probe_spec().expect("a probe plan");
+        assert_eq!(spec.path, "/");
+        assert_eq!(spec.interval, Duration::from_secs(5));
+        assert_eq!(spec.timeout, Duration::from_secs(2));
+        assert_eq!(spec.unhealthy_after, 3);
+    }
+
+    #[test]
+    fn config_from_str_rejects_health_check_without_upstreams() {
+        // A single `proxy_pass` is a one-member group, and a probe there could
+        // only park the member the location needs; `return` and `root` have no
+        // group at all.
+        for action in [
+            r#"proxy_pass: "http://127.0.0.1:8080""#,
+            "return: 403",
+            "root: /srv/www/site",
+        ] {
+            let yaml = format!(
+                r#"
+domains:
+  - name: example.local
+    locations:
+      - {action}
+        health_check: {{ path: /healthz }}
+"#
+            );
+            let err = Config::from_str(&yaml)
+                .expect_err(&format!("{action} must reject health_check"))
+                .to_string();
+            assert_located(&err);
+            assert!(
+                err.contains(r#"domains[0] "example.local": locations[0]"#),
+                "got: {err}"
+            );
+            assert!(err.contains("health_check"), "got: {err}");
+            assert!(err.contains("upstreams"), "got: {err}");
+        }
+    }
+
+    #[test]
+    fn config_from_str_rejects_non_positive_health_check_numbers() {
+        for (table, needle) in [
+            ("{ interval: 0 }", "interval"),
+            ("{ timeout: 0 }", "timeout"),
+            ("{ unhealthy_after: 0 }", "unhealthy_after"),
+        ] {
+            let yaml = format!(
+                r#"
+domains:
+  - name: example.local
+    locations:
+      - upstreams:
+          - proxy_pass: "http://10.0.0.1:8080"
+        health_check: {table}
+"#
+            );
+            let err = Config::from_str(&yaml)
+                .expect_err(&format!("{table} must be rejected"))
+                .to_string();
+            assert!(err.contains("health_check"), "got: {err}");
+            assert!(err.contains(needle), "got: {err}");
+        }
+    }
+
+    #[test]
+    fn config_from_str_rejects_a_bad_health_check_path() {
+        for path in [r#""healthz""#, r#""/healthz?x=1""#, r#""/healthz#frag""#] {
+            let yaml = format!(
+                r#"
+domains:
+  - name: example.local
+    locations:
+      - upstreams:
+          - proxy_pass: "http://10.0.0.1:8080"
+        health_check: {{ path: {path} }}
+"#
+            );
+            let err = Config::from_str(&yaml)
+                .expect_err(&format!("path {path} must be rejected"))
+                .to_string();
+            assert!(err.contains("location health_check: path"), "got: {err}");
         }
     }
 
