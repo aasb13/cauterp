@@ -215,6 +215,10 @@ try:
                 if not chunk:
                     break
                 total += len(chunk)
+except TimeoutError:
+    # Silence that never ends is not a refusal: the client would sit on an open
+    # socket, so this is a failure whatever the byte count says.
+    sys.exit(f"the connection stayed open after {total} byte(s)")
 except (ssl.SSLError, OSError):
     # A bare TCP close (no close_notify) ends the loop the same way from the
     # client's point of view; whatever was already read still counts.
