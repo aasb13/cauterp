@@ -52,8 +52,9 @@ scripts/smoke-test.sh                                 # uses target/{release,deb
 CAUTERP_BIN=/usr/local/bin/cauterp scripts/smoke-test.sh
 ```
 
-It starts two throwaway `python3 -m http.server` backends on ephemeral loopback
-ports and the proxy on `127.0.0.1:8443` / `:8080` with self-signed certs for
+It starts two throwaway `python3 -m http.server` backends plus a socket fixture
+that answers only after a pause, all on ephemeral loopback ports, and the proxy
+on `127.0.0.1:8443` / `:8080` with self-signed certs for
 `app.test`, `static.test` and `service.test`, all inside a `mktemp` directory
 that the exit trap removes. Set `CAUTERP_SMOKE_HTTPS_PORT` and
 `CAUTERP_SMOKE_HTTP_PORT` to run a second copy beside a live instance.
@@ -79,8 +80,11 @@ The directives the README documents are then exercised end to end: `error_page`
 (a local `404` carrying the file's body, `Content-Type` from its extension),
 `add_header` on a proxied response and on a `413`, `max_body_bytes` (`413` over
 the cap), ALPN `h2` (`openssl s_client` reports `h2`, and a real h2 request
-reports `%{http_version}` 2), and the global `limits` bucket (`200` then `429`
-after a reload refills it, `200` again once the plain limits are restored).
+reports `%{http_version}` 2), the per-IP concurrency cap (`503` with
+`Retry-After: 1` and `Connection: close` while a request stalled on a backend
+holds the only slot, `200` again once it finishes), and the global rate bucket
+(`200` then `429` after a reload refills it, `200` again once the plain limits
+are restored).
 
 CI runs it as the `smoke` job (`make smoke`), against the release profile that
 ships. Run it by hand too after a change to TLS, routing, access control, rate

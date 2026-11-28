@@ -52,6 +52,7 @@ printf 'workspace %s\n' "$WORK"
 free_port() { python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()'; }
 PORT1="$(free_port)"
 PORT2="$(free_port)"
+PORT3="$(free_port)"
 
 CERTS="$WORK/certs"
 for host in app.test static.test service.test; do
@@ -86,6 +87,7 @@ domains:
       - { path: /gone, return: 404 }
       - { path: /headers, proxy_pass: "http://127.0.0.1:$PORT1", add_header: { X-Frame-Options: DENY } }
       - { path: /small, proxy_pass: "http://127.0.0.1:$PORT1", max_body_bytes: 4, add_header: { X-Frame-Options: DENY } }
+      - { path: /slow, proxy_pass: "http://127.0.0.1:$PORT3" }
       - { path: /two, proxy_pass: "http://127.0.0.1:$PORT2" }
       - { path: /forbidden, return: 403 }
       - { path: /direct, return: { status: 200, body: "direct-body\n", content_type: text/plain } }
@@ -107,6 +109,24 @@ write_config "$CONFIG"
 (cd "$WORK/backend1" && exec python3 -m http.server "$PORT1" --bind 127.0.0.1) >"$WORK/b1.log" 2>&1 &
 BACKEND_PIDS+=($!)
 (cd "$WORK/backend2" && exec python3 -m http.server "$PORT2" --bind 127.0.0.1) >"$WORK/b2.log" 2>&1 &
+BACKEND_PIDS+=($!)
+# A backend that accepts and answers a few seconds later: a request waiting on
+# an upstream is the one state a request stays in flight long enough to hold an
+# admission slot, since the proxy releases the slot before it streams a response
+# body. It is never probed at startup: /slow is only requested in the admission
+# block, long after this process has bound its port.
+python3 -c '
+import socket, sys, time
+srv = socket.socket()
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind(("127.0.0.1", int(sys.argv[1])))
+srv.listen(8)
+while True:
+    conn, _ = srv.accept()
+    time.sleep(4)
+    conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+    conn.close()
+' "$PORT3" >"$WORK/b3.log" 2>&1 &
 BACKEND_PIDS+=($!)
 
 wait_for_http() {
@@ -343,7 +363,41 @@ version="$(curl_https --http2 -o /dev/null -w '%{http_version}' "$A/")" \
 [ "$version" = 2 ] || fail http2 "expected HTTP/2 from $A/, got HTTP/$version"
 ok "an h2 request is served over HTTP/2"
 
-# The global bucket is deliberately microscopic (one request per 1000s), so this
+# Admission control counts in-flight requests, not sockets, and the slot is
+# released once a response head exists — so it is held by a request waiting on
+# an upstream, not by a slow client. The next request is refused rather than
+# queued, with 503 and `Connection: close` (a client told the service is
+# overloaded should not keep the socket), which is what distinguishes it from
+# the rate rejection below.
+write_config "$CONFIG"
+sed -i 's/^limits: .*/limits: { max_connections: 256, connections_per_ip: 1 }/' "$CONFIG"
+reload
+# The stalled request takes the only per-IP slot for the ~4s the fixture backend
+# holds it; a slow *download* would not, because the slot is released as soon as
+# the response head exists.
+curl_https -o /dev/null "$A/slow" &
+SLOW_PID=$!
+# Registered where the exit trap looks, so a failed assertion below cannot leave
+# the request running.
+BACKEND_PIDS+=("$SLOW_PID")
+wait_until "$A/" 503 || { dump_log; fail admission "the held slot did not reject the next request"; }
+ok "connections_per_ip rejects while its only slot is held"
+assert_status "the rejection is 503, not a queue" 503 "$A/" --http1.1
+assert_header "the 503 carries Retry-After" "$A/" "retry-after: 1" --http1.1
+# HTTP/2 has no Connection header, so the close is asserted on HTTP/1.1 where it
+# is the server's actual signal.
+assert_header "the 503 asks an HTTP/1.1 client to close" "$A/" "connection: close" --http1.1
+# Let the stalled request finish rather than killing it: the permit goes back
+# when the proxy's upstream await ends, and the request completing on its own is
+# what proves the release, not a client disconnect being noticed.
+wait "$SLOW_PID" 2>/dev/null || true
+wait_until "$A/" 200 || { dump_log; fail admission "the released slot never admitted a request"; }
+ok "the released slot admits the next request"
+write_config "$CONFIG"
+reload
+assert_status "the plain limits config drops the per-IP cap" 200 "$A/"
+
+# The global bucket is deliberately microscopic (one request per 1000s), so that
 # block comes last: everything after it would be rejected. A reload rebuilds the
 # limiter from scratch, which is what makes the bucket start full and the first
 # request admitted. `limits.rate` answers 429; only the concurrency caps answer
