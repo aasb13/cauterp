@@ -2282,8 +2282,8 @@ async fn main() -> Result<(), BoxError> {
             if groups.is_empty() {
                 continue;
             }
-            let probe_client = match &client {
-                Some(client) => proxy::BackendClient::clone(client),
+            let probe_client = match client.clone() {
+                Some(client) => client,
                 None => match proxy::build_backend_client(exec.clone()) {
                     Ok(built) => {
                         client = Some(built.clone());
