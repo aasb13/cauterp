@@ -1,0 +1,91 @@
+# A feature request for cauterp.
+#
+# The questions put the request in this project's own terms: an operator action
+# that is impossible today, the config that would express it, and the invariant
+# the design must not break. cauterp mirrors nginx where it can, so a request
+# that names the nginx directive it corresponds to is usually the shortest path
+# to a decision.
+name: Feature request
+description: A capability to add, or behaviour nginx has that cauterp does not
+title: "[feature] "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: capability
+    attributes:
+      label: The capability
+      description: What an operator cannot do today, in the terms of a request or a config. Name what happens now and what should happen instead.
+    validations:
+      required: true
+
+  - type: textarea
+    id: motivation
+    attributes:
+      label: Why
+      description: The deployment or the workflow this unblocks. A request that names the traffic it carries gets a better design than one that names an adjective.
+    validations:
+      required: true
+
+  - type: dropdown
+    id: surface
+    attributes:
+      label: Where it belongs
+      description: The part of the tree you expect it to touch. Pick the closest one when unsure.
+      options:
+        - TLS termination, SNI and certificates
+        - Host routing and location matching
+        - Forwarding and X-Forwarded-* headers
+        - HTTP upgrades and tunneling
+        - PROXY protocol and client IP resolution
+        - Access control and admission (limits, rate limiting)
+        - Config schema
+        - SIGHUP reload
+        - Logging, access log and fingerprints
+        - Observability (metrics, status, health, service domain)
+        - Control socket
+        - Build, install and packaging (Makefile, systemd, Docker)
+        - Documentation only
+        - Not sure
+    validations:
+      required: true
+
+  - type: textarea
+    id: config
+    attributes:
+      label: The config it would need
+      description: The keys as you would want to write them, if this needs config at all. New keys mean the structs, `DEFAULT_CONFIG`, the committed `config.yaml` and the README all move together.
+      render: yaml
+      placeholder: |
+        domains:
+          - name: app.example.com
+            locations:
+              - path: /api
+                proxy_pass: "http://127.0.0.1:8080"
+    validations:
+      required: false
+
+  - type: input
+    id: nginx
+    attributes:
+      label: nginx equivalent
+      description: The directive or behaviour this mirrors, when there is one.
+      placeholder: "proxy_read_timeout, split_clients, limit_conn"
+    validations:
+      required: false
+
+  - type: textarea
+    id: constraints
+    attributes:
+      label: Constraints
+      description: What the design must not break. The invariants are fail-closed TLS, an SNI/Host disagreement answering 444, an all-or-nothing reload, one pooled backend client for the process, and `panic = "unwind"`.
+    validations:
+      required: false
+
+  - type: input
+    id: model
+    attributes:
+      label: Model
+      description: The provider and model, when an AI model helped write this request. Leave it empty otherwise.
+      placeholder: "anthropic/claude-opus-5"
+    validations:
+      required: false

@@ -1,0 +1,126 @@
+# A bug report for cauterp.
+#
+# The questions are the ones triage needs: the tree, the component, the config
+# that was actually loaded, and what the log said. A report that omits the config
+# usually turns out to be a key the parser silently ignored, since the config
+# structs carry no deny_unknown_fields and a typo is accepted in silence.
+name: Bug report
+description: cauterp behaves differently from what the documentation, a config comment or an invariant says it should
+title: "[bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        A security-relevant defect belongs in
+        [SECURITY.md](../../blob/master/SECURITY.md) and the security report
+        form, not here: an unfixed vulnerability filed as a bug is a public
+        disclosure.
+
+  - type: checkboxes
+    id: preconditions
+    attributes:
+      label: Before filing
+      options:
+        - label: This is not a security vulnerability. Those go through SECURITY.md.
+          required: true
+        - label: I ran `cauterp --dump-config` and the effective config is what I expected.
+          required: false
+
+  - type: input
+    id: version
+    attributes:
+      label: Version or commit
+      description: Output of `cauterp --version`, or the short sha of the tree you built.
+      placeholder: "cauterp 0.1.0 / 8d162a8"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      description: Where the behaviour lives. Pick the closest one when unsure.
+      options:
+        - TLS termination, SNI and certificates
+        - Host routing and location matching
+        - Forwarding and X-Forwarded-* headers
+        - HTTP upgrades and tunneling
+        - PROXY protocol and client IP resolution
+        - Access control and admission (limits, rate limiting)
+        - Config parsing, validation and --dump-config
+        - SIGHUP reload
+        - Logging, access log and fingerprints
+        - Observability (metrics, status, health, service domain)
+        - Control socket
+        - Build, install and packaging (Makefile, systemd, Docker)
+        - Not sure
+    validations:
+      required: true
+
+  - type: textarea
+    id: config
+    attributes:
+      label: Config
+      description: The smallest `config.yaml` that shows it, redacted as needed. Paste the file rather than describing it.
+      render: yaml
+      placeholder: |
+        domains:
+          - name: app.example.com
+            locations:
+              - proxy_pass: "http://127.0.0.1:8080"
+    validations:
+      required: false
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Reproduction
+      description: The exact commands, including the SNI and Host you used and where cauterp was listening.
+      render: shell
+      placeholder: |
+        curl -k --resolve app.example.com:8443:127.0.0.1 \
+          https://app.example.com:8443/ -H 'Host: app.example.com'
+    validations:
+      required: true
+
+  - type: textarea
+    id: behaviour
+    attributes:
+      label: Expected and observed
+      description: What should have happened and what happened instead. Include status codes and response headers when they matter.
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Log evidence
+      description: The relevant `access.log` or `error.log` lines, or the `tls clienthello fingerprint` line for the connection.
+      render: shell
+    validations:
+      required: false
+
+  - type: dropdown
+    id: deployment
+    attributes:
+      label: Deployment
+      description: How cauterp was running when you saw it.
+      options:
+        - systemd unit from scripts/install-systemd.sh
+        - Docker or docker compose
+        - Release binary run by hand
+        - Debug build from master
+        - Behind another proxy or load balancer
+        - Not sure
+    validations:
+      required: true
+
+  - type: input
+    id: model
+    attributes:
+      label: Model
+      description: The provider and model, when an AI model helped write this report. Leave it empty otherwise.
+      placeholder: "anthropic/claude-opus-5"
+    validations:
+      required: false
