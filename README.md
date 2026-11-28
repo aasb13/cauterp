@@ -68,7 +68,7 @@ behaviour working, and the failure is logged with its fingerprint.
 | TLS termination | Per-domain certificates chosen by SNI; TLS 1.2/1.3; per-domain minimum version, ALPN and optional client-certificate auth. Fail-closed: no default certificate unless a `default` section opts in. |
 | Host routing | Exact names and `*.suffix` wildcards (one label); exact wins, then the longest wildcard suffix. nginx-style `locations` matching on segment-boundary prefixes, longest wins. |
 | Actions | Forward to a backend (`proxy_pass`), forward across a balanced group (`upstreams`), answer directly (`return`: status, redirect, or body), or serve files from disk (`root`). |
-| Upstreams | Weighted `round_robin`, `least_conn`, `ip_hash`; up to 5 transport-level retries for idempotent requests; passive health with exponential parking; upstream TLS with extra CAs, SNI override and mTLS. |
+| Upstreams | Weighted `round_robin`, `least_conn`, `ip_hash`; up to 5 transport-level retries for idempotent requests; passive health with exponential parking, or opt-in active `health_check` probes; upstream TLS with extra CAs, SNI override and mTLS. |
 | Static files | `index`, SPA fallback, autoindex, `ETag`/`Last-Modified`/`304`, single-range `206`/`416`, and per-domain `error_page` files. |
 | Access control | nginx `allow`/`deny` CIDRs, HTTP basic auth, per-location body cap, response headers, and `trusted_proxies` for real-client-IP resolution. |
 | Admission control | Process-wide and per-IP concurrency caps, a global per-IP token bucket, and per-location `limit_req`. |
@@ -93,8 +93,9 @@ behaviour working, and the failure is logged with its fingerprint.
   yet: no reload trigger, no stats, no drain.
 - **Metrics anywhere except the reserved domain**, and no per-path or
   per-client labels — cardinality is bounded by the config.
-- **Active upstream health checks.** Members are judged by real request
-  outcomes only.
+- **Health checks beyond a plain HTTP `GET`.** `health_check` probes a path on
+  each member and judges the status; it does not check a response body, speak
+  gRPC/`TCP`-only checks, or take a per-member override.
 - **`proxy_pass` path rewriting, regex locations, or named locations.** The
   request path is forwarded unchanged.
 
@@ -140,6 +141,11 @@ domains:
     locations:
       - path: /api
         proxy_pass: "http://127.0.0.1:5000"
+      - path: /v2
+        upstreams:                        # or `proxy_pass` for a single backend
+          - proxy_pass: "http://10.0.0.1:8080"
+          - proxy_pass: "http://10.0.0.2:8080"
+        health_check: { path: /healthz, interval: 5, timeout: 2, unhealthy_after: 3 }
       - path: /
         root: /srv/www/site
 default:                                  # optional catch-all host
@@ -197,12 +203,27 @@ and query a client sends are what the backend receives, and the original
 | `upstream_tls.trusted_ca` | — | Extra trust anchors, additive to the system roots. |
 | `upstream_tls.server_name` | — | SNI/certificate name when it differs from the URL host. |
 | `upstream_tls.client_cert`, `client_key` | — | Client certificate and key for mTLS; set together. |
+| `health_check` | — | Probe the members yourself instead of waiting for requests to fail. Only valid beside `upstreams`: a single `proxy_pass` has no group to choose between. |
+| `health_check.path` | `/` | Absolute path requested on each member. No query. |
+| `health_check.interval` | `5` | Seconds between probe rounds, and the length of a park a failed probe writes. |
+| `health_check.timeout` | `2` | Seconds one probe may take before it counts as a failure. |
+| `health_check.unhealthy_after` | `3` | Consecutive failed probes before a member is parked. |
 
 A stale pooled connection closed by an idle backend is replayed once on a fresh
 connection regardless of `retries`. Three consecutive transport failures park a
 member for 1s, doubling to 30s; a success resets it. All members parked still
-means one is tried. The full selection, retry and health rules are in
-[docs/upstreams.md](docs/upstreams.md).
+means one is tried.
+
+`health_check` replaces that guessing with one `GET` per member per `interval`,
+sent to the member's own address through the group's client (so `https://`
+members are probed with the group's `upstream_tls` settings). A probe passes on
+2xx and 3xx; a transport error, a deadline, or any 4xx/5xx fails it, because a
+404 at a health path is a misconfiguration rather than health. Failures count
+toward the same per-member streak a real request does, and a pass clears it the
+same way a successful request does, so the two never disagree. A probe-driven
+park lasts one interval instead of the passive cooldown, so a dead member is
+skipped between rounds and a recovered one returns at the next. The full
+selection, retry and health rules are in [docs/upstreams.md](docs/upstreams.md).
 
 ### TLS
 
@@ -449,7 +470,7 @@ Modules:
 | `src/main.rs` | Config structs, parse/validate/normalise, CLI, listeners, graceful shutdown, SIGHUP reload, cert-expiry monitor, `DEFAULT_CONFIG`. |
 | `src/tls.rs` | Cert loading and validation, SNI resolution, per-domain TLS policy, fail-closed handshake. |
 | `src/proxy.rs` | Host/SNI enforcement, location matching, request forwarding, `return`, 444/502/504, X-Forwarded handling, upgrades. |
-| `src/upstream.rs` | Upstream groups, balancing, retries, passive health, upstream TLS. |
+| `src/upstream.rs` | Upstream groups, balancing, retries, passive health, the optional `health_check` probe loop, upstream TLS. |
 | `src/access.rs` | Real client IP, `allow`/`deny`, basic auth, body cap, response headers. |
 | `src/ratelimit.rs` | Concurrency caps and token buckets (`limits`, `limit_req`). |
 | `src/files.rs` | `root` locations, conditional and range requests, `error_page` files. |

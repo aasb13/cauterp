@@ -103,6 +103,42 @@
 #         # client_cert: /etc/cauterp/client.pem
 #         # client_key:  /etc/cauterp/client.key
 
+# --- Active health checks (OPTIONAL, only with `upstreams`) -----------------
+# Without this table a member is judged only by the requests it is asked to
+# serve: three consecutive transport failures park it. A backend that dies
+# therefore keeps taking its share of the cycle until real client requests have
+# timed out on it. `health_check` makes cauterp ask instead — every `interval`
+# seconds it sends one GET to `path` on each member, and takes a member out of
+# rotation after `unhealthy_after` consecutive failures. A passing probe brings
+# it straight back, so recovery is noticed on the next round rather than after
+# the passive cooldown, and a dead member is skipped between rounds.
+#
+# A probe is healthy on 2xx or 3xx. A transport error, a timeout, or any 4xx/5xx
+# is a failure: a 404 at a health path usually means the path is wrong, and
+# reading that as healthy would hide the mistake. Probes go to the member's own
+# address over the group's `upstream_tls` settings (so https members are probed
+# the way they are reached) and carry a cauterp User-Agent, so they are
+# recognisable in the backend's own access log.
+#
+# Health is one record per member: a probe failure counts toward the same
+# streak a request failure does, so a probe-parked member is skipped by every
+# balancing strategy exactly like a passively parked one. Only the park length
+# differs — one probe interval, because the next round re-tests the member.
+#
+# Only valid beside `upstreams`: a single `proxy_pass` has no group to choose
+# between, so the table there is a config error rather than a no-op.
+#
+#   locations:
+#     - path: /api
+#       upstreams:
+#         - proxy_pass: "http://10.0.0.1:8080"
+#         - proxy_pass: "http://10.0.0.2:8080"
+#       health_check:
+#         path: /healthz      # default "/"
+#         interval: 5         # seconds between rounds
+#         timeout: 2          # seconds per probe
+#         unhealthy_after: 3  # consecutive failures before parking
+
 # --- Access control (OPTIONAL, per location) --------------------------------
 # `allow` entries are all consulted before `deny` entries; the first match wins
 # and no match allows. `allow: [lan]` plus `deny: ["all"]` is an allowlist.

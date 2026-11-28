@@ -44,6 +44,11 @@ domains:
           - proxy_pass: "https://10.0.0.2:8443"
         strategy: round_robin              # round_robin | least_conn | ip_hash
         retries: 1                         # 0..=5, replayable requests only
+        health_check:                      # optional, only beside `upstreams`
+          path: /healthz                   # default "/", absolute, no query
+          interval: 5                      # seconds between rounds, default 5
+          timeout: 2                       # seconds per probe, default 2
+          unhealthy_after: 3               # consecutive failures, default 3
         upstream_tls:                      # applies to the https:// members
           verify: true
           trusted_ca: /etc/cauterp/ca.pem
@@ -81,7 +86,9 @@ Key points about the current schema:
 - **Exactly one action per location**: `proxy_pass` (one backend), `upstreams`
   (a group), `return` (a direct answer) or `root` (static files). Any other
   combination, and any of `strategy`/`retries`/`upstream_tls` on a non-upstream
-  location, is a config error.
+  location, is a config error. `health_check` goes further and demands
+  `upstreams` — there is no group to probe beside a single `proxy_pass`, a
+  `return` or a `root`.
 - **Path matching** is a segment-boundary prefix match, longest wins: `/api`
   matches `/api` and `/api/...` but not `/api-v2`. A path matching no location
   answers `404`. Request paths are forwarded unchanged — no rewrite, no regex,
@@ -93,6 +100,21 @@ Key points about the current schema:
   consecutive transport failures park a member for 1s, doubling to 30s; one
   success resets it, and a fully parked group still serves its least-failed
   member. A stale pooled connection is replayed once regardless of `retries`.
+- **Optional `health_check`** probes the members instead of waiting for requests
+  to fail: one loop per group sends a `GET` to `path` on every member each
+  `interval`, and `unhealthy_after` consecutive failures park the member. It
+  writes the *same* per-member health record the request path writes (a failure
+  advances the shared streak, a pass goes through `note_success`); the only
+  difference is the park, which lasts one interval (`parked_until = now +
+  interval`) rather than joining the passive 1s..30s doubling, so the next round
+  re-decides the member. 2xx/3xx pass; a transport error, a deadline or any
+  4xx/5xx fails. A probe goes to the member's own authority through the group's
+  client (`pooled_client`, so `upstream_tls` applies). The loops hold a `Weak`
+  on their group and end when a SIGHUP drops the old routing generation — that
+  ownership is why there is no cancellation token. `src/upstream.rs` owns
+  `ProbeSpec` and the pure verdict (`apply_probe`); `main.rs` spawns the loops
+  from the route map on the listener's graceful executor, never from
+  `resolve_location`, which stays a pure function the tests call.
 - **`upstream_tls`** applies to `https://` members only, and every field is
   optional: verification is on against the system roots by default,
   `trusted_ca` adds anchors (additive), `server_name` overrides the SNI and
@@ -200,9 +222,11 @@ src/proxy.rs        ProxyService: Host/SNI enforcement, nginx-style location
                     responses. Location/Return/Action types, resolve_location,
                     RouteConfig::select_location.
 src/upstream.rs     UpstreamGroup: weighted round robin, least_conn and ip_hash
-                    selection, passive-health parking, the retry budget, and the
-                    per-group upstream_tls client. Selection is a pure decision
-                    over the group state with the clock injected.
+                    selection, passive-health parking and the optional
+                    health_check probe loop, the retry budget, and the
+                    per-group upstream_tls client. Selection and probe verdicts
+                    are pure decisions over the group state with the clock
+                    injected.
 src/access.rs       Per-location allow/deny, basic auth (constant-time digests),
                     max_body_bytes, add_header, and real_client_ip — the
                     trusted_proxies X-Forwarded-For walk, published to the whole
@@ -389,12 +413,12 @@ grace small; a restart with no long download in flight drains in milliseconds.
   matching, header stripping, `CountingBody` byte counting, the upgrade tunnel),
   and the feature modules that own a decision worth pinning down:
   `src/tls.rs` (wildcard/SNI resolution, TLS policy), `src/upstream.rs`
-  (balancing, parking, retry eligibility), `src/access.rs` (CIDR rules, the
-  forwarded-for walk, digest comparison), `src/ratelimit.rs` (refill and burst
-  arithmetic, eviction), `src/files.rs` (traversal rejection, conditionals,
-  ranges), `src/metrics.rs` (rendering) and `src/logging.rs` (formats, request
-  ids, rotation). There is no `tests/` integration directory and no test harness
-  beyond `cargo test`.
+  (balancing, parking, probe verdicts, retry eligibility), `src/access.rs`
+  (CIDR rules, the forwarded-for walk, digest comparison), `src/ratelimit.rs`
+  (refill and burst arithmetic, eviction), `src/files.rs` (traversal rejection,
+  conditionals, ranges), `src/metrics.rs` (rendering) and `src/logging.rs`
+  (formats, request ids, rotation). There is no `tests/` integration directory
+  and no test harness beyond `cargo test`.
 - `src/control.rs` tests the command dispatch and the request/reply framing
   separately: the dispatch cases are plain assertions on `dispatch`, and the
   framing tests drive `handle_conn` over a `tokio::io::duplex` pair (CRLF
