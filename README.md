@@ -100,9 +100,15 @@ behaviour working, and the failure is logged with its fingerprint.
 
 ### Caveats worth knowing
 
-- **`444` is an HTTP-layer approximation.** nginx writes zero bytes and closes
-  the socket; cauterp builds a `444` response with `Connection: close` and an
-  empty body. A scanner sees a non-standard status line rather than silence.
+- **`444` means what it means in nginx: the connection closes with no answer.**
+  A request refused this way — an SNI/`Host` disagreement, an unknown host with
+  no catch-all — gets zero HTTP bytes: no status line, no headers, no body. The
+  transport is shut down, so a client sees a TLS `close_notify` (where the
+  transport can carry one) and then EOF, exactly as if it had connected to a
+  server that hung up. Nothing about the proxy, the host it was asked for or the
+  reason for the refusal reaches the wire. An HTTP/2 connection is closed the
+  same way; there the refusal ends the connection instead of a stream, because
+  there is no per-stream status to withhold.
 - **`X-Forwarded-For` is single-hop.** It carries the connection's peer
   address (or PROXY-protocol source), and any client-supplied chain is
   stripped. `trusted_proxies` changes only which address `allow`/`deny` treats
@@ -489,7 +495,8 @@ Against the running example above:
 # works: SNI == Host == configured domain
 curl -k --resolve example.local:8443:127.0.0.1 https://example.local:8443/
 
-# 444: Host differs from SNI
+# 444: Host differs from SNI — the connection closes with no response at all,
+# so curl reports exit 52 (empty reply) rather than a status
 curl -k --resolve example.local:8443:127.0.0.1 https://example.local:8443/ \
      -H "Host: other.example.local"
 

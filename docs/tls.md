@@ -51,10 +51,12 @@ canonical lowercase, dot-stripped name, so `*.Example.COM.` collides with
 
 The HTTP routing table resolves with the identical precedence. A request that
 terminated TLS on a wildcard certificate therefore reaches that pattern's
-`locations` instead of answering 444 for lack of an exact entry. SNI/`Host`
-**equality** is still compared on the two exact request values, so the
-anti-smuggling rule is unaffected: a wildcard certificate never makes two
-different host names interchangeable.
+`locations` instead of being refused with `444` for lack of an exact entry.
+SNI/`Host` **equality** is still compared on the two exact request values, so
+the anti-smuggling rule is unaffected: a wildcard certificate never makes two
+different host names interchangeable. A refusal of this kind writes no HTTP
+bytes at all — the connection is closed below the HTTP stack, with a TLS
+`close_notify` on this transport and then EOF.
 
 ## Per-domain TLS policy
 
