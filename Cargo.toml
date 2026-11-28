@@ -79,7 +79,7 @@ pin-project-lite = "0.2"
 # Basic` credentials.
 sha2 = "0.11"
 subtle = "2.6"
-base64 = "0.22"
+base64 = "0.23"
 # `Content-Type` for served files and error pages, from the file extension.
 # Already a transitive dependency (via rama), so this pulls nothing new.
 mime_guess = "2.0"

@@ -242,6 +242,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
 
 [[package]]
+name = "base64"
+version = "0.23.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
+
+[[package]]
 name = "bindgen"
 version = "0.72.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -345,7 +351,7 @@ name = "cauterp"
 version = "0.1.0"
 dependencies = [
  "arc-swap",
- "base64",
+ "base64 0.23.1",
  "clap",
  "flate2",
  "mime_guess",
@@ -1670,7 +1676,7 @@ version = "3.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1d30c53c26bc5b31a98cd02d20f25a7c8567146caf63ed593a9d87b2775291be"
 dependencies = [
- "base64",
+ "base64 0.22.1",
  "serde_core",
 ]
 
@@ -1945,7 +1951,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "09f80ff9916d187cbb59cee13ec12755bcc46ec595471271ce71841c2fc14a33"
 dependencies = [
  "ahash",
- "base64",
+ "base64 0.22.1",
  "rama-core",
  "rama-crypto",
  "rama-dns",
@@ -2043,7 +2049,7 @@ checksum = "bdbb5a0371fe925e240d925ed5feecfc7ba5ef6843c66f66420ec6b77aa37bae"
 dependencies = [
  "ahash",
  "aws-lc-rs",
- "base64",
+ "base64 0.22.1",
  "openssl-probe",
  "rama-boring",
  "rama-core",
@@ -2109,7 +2115,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4a925c1e41015994dbf797972cc62aa52fd92385ed7f7416acac56f3dff5c918"
 dependencies = [
  "arc-swap",
- "base64",
+ "base64 0.22.1",
  "flate2",
  "pin-project-lite",
  "prost",
@@ -2164,7 +2170,7 @@ checksum = "93b913a35449ba4697107dfb6f739849dfd0fa14fdf5c3da55b18ae5a56c82fd"
 dependencies = [
  "ahash",
  "async-compression",
- "base64",
+ "base64 0.22.1",
  "bitflags 2.13.1",
  "compression-codecs",
  "compression-core",
@@ -2254,7 +2260,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9ef54cc53e45dbd0b63caf14be1bdf1c22663a07955239e307c25e6e1e5c95d8"
 dependencies = [
  "ahash",
- "base64",
+ "base64 0.22.1",
  "const_format",
  "httpdate",
  "jiff",
