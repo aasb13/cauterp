@@ -3,8 +3,10 @@
 # End-to-end smoke test against a real listener: three throwaway hosts
 # (app.test, static.test, service.test) on 127.0.0.1:8443 in front of two
 # python3 backends, asserting routing, access control, rate limiting, static
-# files, the plain-HTTP redirect, the reserved domain, Host/SNI disagreement
-# and one SIGHUP reload.
+# files, the plain-HTTP redirect, the reserved domain, Host/SNI disagreement,
+# fail-closed TLS (and the fingerprint line each rejected handshake leaves),
+# one SIGHUP reload that takes and one that is refused, and every directive the
+# README documents but nothing exercised.
 # Needs bash, curl, openssl and python3, plus an already-built binary (this
 # never builds): target/release/cauterp, target/debug/cauterp or CAUTERP_BIN.
 set -euo pipefail
@@ -130,6 +132,34 @@ assert_body() {
   [ "$got" = "$want" ] || fail "$name" "expected '$want' from $url, got '$got'"
   ok "$name"
 }
+# One handshake attempt, output (stdout and stderr merged) and exit status kept
+# apart by the caller. `</dev/null` stops s_client from waiting on a terminal,
+# and `timeout` bounds an abort that would otherwise sit on a socket the proxy
+# has already closed.
+tls_handshake() {
+  timeout 10 openssl s_client -connect "127.0.0.1:$HTTPS_PORT" "$@" </dev/null 2>&1
+}
+assert_tls_rejected() {
+  local name=$1 out rc=0; shift
+  out="$(tls_handshake "$@")" || rc=$?
+  [ "$rc" -ne 124 ] || fail "$name" "s_client timed out instead of being aborted"
+  [ "$rc" -ne 0 ] || fail "$name" "the handshake completed; it should have been aborted"
+  # A certificate anywhere in the output means the server answered a ClientHello
+  # it has no cert for — the exact leak fail-closed mode exists to prevent.
+  case "$out" in
+    *"BEGIN CERTIFICATE"*) fail "$name" "the server presented a certificate: $out" ;;
+  esac
+  ok "$name"
+}
+assert_tls_accepted() {
+  local name=$1 out rc=0; shift
+  out="$(tls_handshake "$@")" || rc=$?
+  [ "$rc" -eq 0 ] || fail "$name" "the handshake failed for a configured domain: $out"
+  case "$out" in
+    *"BEGIN CERTIFICATE"*) ok "$name" ;;
+    *) fail "$name" "no certificate in the server's output: $out" ;;
+  esac
+}
 wait_until() {
   for _ in $(seq 1 150); do
     [ "$(curl_https -o /dev/null -w '%{http_code}' "$1" 2>/dev/null || true)" = "$2" ] && return 0
@@ -138,6 +168,16 @@ wait_until() {
   return 1
 }
 dump_log() { printf -- '--- cauterp log ---\n' >&2; cat "$WORK/cauterp.log" >&2; }
+# Both log sinks are non-blocking (`tracing_appender`), so a line can land a
+# moment after the event it records; poll instead of sleeping a fixed interval.
+wait_for_log() {
+  local name=$1 pattern=$2
+  for _ in $(seq 1 40); do
+    grep -qE -- "$pattern" "$WORK/cauterp.log" && ok "$name" && return 0
+    sleep 0.05
+  done
+  dump_log; fail "$name" "no log line matching /$pattern/"
+}
 
 wait_until "$V/health" 200 || { dump_log; fail proxy "never answered $V/health"; }
 ok "proxy listening"
@@ -170,6 +210,25 @@ case "$metrics" in
   *) fail metrics "$V/metrics does not mention cauterp_requests_total" ;;
 esac
 assert_status "Host/SNI disagreement is 444" 444 "$A/direct" --http1.1 -H "Host: other.test"
+
+# Fail-closed TLS, asserted at the handshake rather than inferred from the 444
+# above: a ClientHello that names no configured domain is aborted with no
+# certificate presented (a fallback cert would hand a scanner this proxy's
+# hostnames), while a configured name completes the handshake. `-noservername`
+# keeps openssl from inventing an SNI to make the case pass by accident.
+assert_tls_rejected "a ClientHello with no SNI is refused" -noservername
+assert_tls_rejected "a ClientHello with an unknown SNI is refused" -servername nosuch.test
+assert_tls_accepted "a ClientHello naming a configured domain completes" -servername app.test
+
+# The rejections above must also be visible in the log: fingerprint.rs runs
+# before cert resolution, so probing traffic is recorded with its SNI and with
+# `domain=None` (the resolved domain, empty when no configured domain matched).
+# The no-SNI and unknown-SNI cases are asserted separately, so a change that
+# silently carries the SNI forward cannot satisfy both at once.
+wait_for_log "the no-SNI rejection is fingerprinted" \
+  'tls clienthello fingerprint .*sni=None domain=None'
+wait_for_log "the unknown-SNI rejection is fingerprinted with its SNI" \
+  'tls clienthello fingerprint .*sni=Some\("nosuch\.test"\) domain=None'
 
 # A new route appears after SIGHUP; the routes that were already there keep
 # serving, which is what an all-or-nothing reload has to preserve.
