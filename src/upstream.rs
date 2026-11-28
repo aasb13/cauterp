@@ -1303,9 +1303,10 @@ mod tests {
         for _ in 0..FAILURES_BEFORE_PARK {
             g.note_transport_failure(0, next_round);
         }
-        assert!(
-            g.eligible_at(next_round + Duration::from_millis(999))
-                .is_empty()
+        assert_eq!(
+            g.eligible_at(next_round + Duration::from_millis(999)),
+            vec![1],
+            "member 0 must stay parked for the full 1s while member 1 keeps serving"
         );
         assert_eq!(
             g.eligible_at(next_round + Duration::from_secs(1)),
