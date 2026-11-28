@@ -343,4 +343,20 @@ version="$(curl_https --http2 -o /dev/null -w '%{http_version}' "$A/")" \
 [ "$version" = 2 ] || fail http2 "expected HTTP/2 from $A/, got HTTP/$version"
 ok "an h2 request is served over HTTP/2"
 
+# The global bucket is deliberately microscopic (one request per 1000s), so this
+# block comes last: everything after it would be rejected. A reload rebuilds the
+# limiter from scratch, which is what makes the bucket start full and the first
+# request admitted. `limits.rate` answers 429; only the concurrency caps answer
+# 503 (docs/rate-limiting.md).
+sed -i 's/^limits: .*/limits: { max_connections: 256, connections_per_ip: 64, rate: { rps: 0.001, burst: 1 } }/' "$CONFIG"
+reload
+assert_status "limits.rate admits the first request after the reload" 200 "$A/"
+assert_status "limits.rate rejects the next one" 429 "$A/"
+
+# Back to the plain limits, so the script also proves a reload that loosens the
+# limits takes effect: the same request answers 200 again.
+write_config "$CONFIG"
+reload
+assert_status "the plain limits config admits requests again" 200 "$A/"
+
 printf 'smoke test passed\n'
