@@ -13,7 +13,7 @@ CARGO ?= cargo
 CAUTERP_BIN ?= target/release/cauterp
 
 .DEFAULT_GOAL := help
-.PHONY: help build release check fmt clippy test config-roundtrip validate smoke install docker clean
+.PHONY: help build release check fmt clippy test config-roundtrip lint-scripts validate smoke install docker clean
 
 help: ## Show the available targets
 	@awk 'BEGIN {FS = ":.*## "} /^[a-z-]+:.*## / {printf "  %-16s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -31,6 +31,11 @@ fmt: ## Formatting check (edition pinned in .rustfmt.toml)
 
 clippy: ## Lints, warnings denied
 	$(CARGO) clippy --all-targets --locked -- -D warnings
+
+# Not part of `check`: shellcheck is not a cargo tool, and a developer without it
+# must still be able to run the Rust gate. CI invokes this target directly.
+lint-scripts: ## Shellcheck every script in scripts/ (needs shellcheck)
+	shellcheck -x scripts/*.sh
 
 test: ## Unit tests
 	$(CARGO) test --locked

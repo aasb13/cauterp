@@ -442,13 +442,22 @@ Applies to the HTTPS listener only. The resolved address is what `X-Real-IP`,
 the checkout it lives in (`cargo build --release --locked`), installs it, creates
 the `cauterp` user, seeds `/etc/cauterp/`, and installs the unit. It does not
 enable or start the service unless you pass `--start`; `--enable` only enables it
-at boot. The binary is replaced by an atomic rename, so re-running the installer
-works while the service is up — the running process keeps the old binary until it
-is restarted. Before finishing, the installer runs `--dump-config`, and when the
-certs directory has content it runs the full `--validate` **as the cauterp user**:
-that is the only way to catch the usual deployment mistake, a certificate the
-service user cannot read. `--no-build` installs an existing binary, `--no-validate`
-skips the preflight, and `--uninstall [--purge]` removes the service again.
+at boot. The candidate binary is validated *before* it replaces the installed
+one: `--dump-config` against the installed config, plus the full `--validate`
+**as the cauterp user** when the certs directory has domains, which is the only
+way to catch the usual deployment mistake of a certificate that user cannot read.
+A config or certificate that fails therefore leaves the installed binary and unit
+untouched. The swap itself is an atomic rename, so re-running the installer works
+while the service is up — the running process keeps the old binary until it is
+restarted — and with `--start` a service that is not active within 15s is rolled
+back to the previous binary, with the unit's last journal lines printed.
+`--dry-run` prints every action and its paths without changing anything or
+needing root; `--no-build` installs an existing binary, `--no-validate` skips the
+preflight, and `--uninstall [--purge]` removes the service again.
+
+For local or staging certificates, `./scripts/gen-certs.sh app.local` writes
+`certs/app.local/{fullchain,privkey}.pem` in the layout the daemon loads (see
+[Certificates](#certificates)).
 
 Non-default paths (`CAUTERP_BIN_DST`, `CAUTERP_CONFIG_DIR`, `CAUTERP_CERTS_DIR`,
 `CAUTERP_LOG_DIR`) are written into a `cauterp.service.d` drop-in, so the unit
@@ -460,10 +469,14 @@ The unit runs unprivileged with `AmbientCapabilities=CAP_NET_BIND_SERVICE`,
 files; for Certbot's `live/` and `archive/` directories use an ACL:
 `setfacl -R -m u:cauterp:rX /etc/letsencrypt/live /etc/letsencrypt/archive`.
 
-**Docker.** The multi-stage `Dockerfile` builds a release binary and runs it as
-a non-root user on `debian:bookworm-slim`. Inside the container it listens on
-8443/8080; `docker-compose.yml` maps 443→8443 and 80→8080 and mounts config and
-certs read-only. `docker compose kill -s SIGHUP` reloads. Point `proxy_pass` at
+**Docker.** `./scripts/install-docker.sh` builds the image, validates
+`./config.yaml` and `./certs` inside it with the same read-only mounts the
+service gets, and starts the container; `--down` stops and removes it, `--logs`
+follows the log. It needs a non-empty `./certs`, which `gen-certs.sh` fills. The
+multi-stage `Dockerfile` builds a release binary and runs it as a non-root user
+on `debian:bookworm-slim`. Inside the container it listens on 8443/8080;
+`docker-compose.yml` maps 443→8443 and 80→8080 and mounts config and certs
+read-only. `docker compose kill -s SIGHUP` reloads. Point `proxy_pass` at
 `host.docker.internal:<port>` (or another compose service), not `127.0.0.1`,
 which inside the container is the container itself.
 
