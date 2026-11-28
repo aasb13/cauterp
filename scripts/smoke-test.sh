@@ -190,6 +190,38 @@ assert_tls_rejected() {
   esac
   ok "$name"
 }
+# The bytes a client actually receives for one request, counted over a real TLS
+# connection. A refusal is indistinguishable from a server that hangs up, and
+# only the wire can show that: a status code here would mean the 444 status line
+# is still being written.
+tls_response_bytes() {
+  local sni=$1 host=$2
+  python3 - "$HTTPS_PORT" "$sni" "$host" <<'PY'
+import socket, ssl, sys
+
+port, sni, host = int(sys.argv[1]), sys.argv[2], sys.argv[3]
+ctx = ssl.create_default_context()
+ctx.check_hostname = False
+ctx.verify_mode = ssl.CERT_NONE
+total = 0
+try:
+    with socket.create_connection(("127.0.0.1", port), timeout=10) as raw:
+        with ctx.wrap_socket(raw, server_hostname=sni) as tls:
+            tls.sendall(
+                f"GET / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n".encode()
+            )
+            while True:
+                chunk = tls.recv(4096)
+                if not chunk:
+                    break
+                total += len(chunk)
+except (ssl.SSLError, OSError):
+    # A bare TCP close (no close_notify) ends the loop the same way from the
+    # client's point of view; whatever was already read still counts.
+    pass
+print(total)
+PY
+}
 assert_tls_accepted() {
   local name=$1 out rc=0; shift
   out="$(tls_handshake "$@")" || rc=$?
@@ -274,10 +306,18 @@ for field in version requests_total domains; do
   esac
 done
 ok "reserved domain /status reports version, requests_total and domains"
-assert_status "Host/SNI disagreement is 444" 444 "$A/direct" --http1.1 -H "Host: other.test"
+# nginx's 444 writes nothing at all: the connection is closed under the HTTP
+# stack, so there is no status line to read. curl turns an empty reply into exit
+# 52 without a status code, so the byte count comes from a raw TLS client.
+refused_bytes="$(tls_response_bytes app.test other.test)" \
+  || fail "Host/SNI disagreement closes with no bytes" "the TLS client failed"
+[ "$refused_bytes" = 0 ] \
+  || fail "Host/SNI disagreement closes with no bytes" "the client read $refused_bytes response byte(s)"
+ok "Host/SNI disagreement closes the connection with no response bytes"
+assert_body "the proxy still serves after a refused connection" "backend-one" "$A/"
 
-# Fail-closed TLS, asserted at the handshake rather than inferred from the 444
-# above: a ClientHello that names no configured domain is aborted with no
+# Fail-closed TLS, asserted at the handshake rather than inferred from the
+# refusal above: a ClientHello that names no configured domain is aborted with no
 # certificate presented (a fallback cert would hand a scanner this proxy's
 # hostnames), while a configured name completes the handshake. `-noservername`
 # keeps openssl from inventing an SNI to make the case pass by accident.
