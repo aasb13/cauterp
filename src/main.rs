@@ -515,8 +515,8 @@ fn build_default_route_config(config: &Config) -> Result<Option<proxy::RouteConf
 /// Called at startup and after every successful reload to hand the probe
 /// supervisor a generation's groups. The loops it starts hold a `Weak` on their
 /// group, so the snapshot's own lifetime decides when they stop: a reload that
-/// swaps the map drops the old groups, and staging this list before the swap
-/// would only delay the exit of loops whose group is already gone.
+/// swaps the map drops the old groups and their loops exit on their own, which
+/// is why this list never has to be cancelled or reconciled with the old one.
 fn probe_groups(
     backends: &HashMap<String, proxy::RouteConfig>,
     default_route: &Option<proxy::RouteConfig>,
