@@ -225,55 +225,108 @@ src/logging.rs      tracing subscriber init, daily-rotating access.log +
 
 ## Architecture and control flow
 
-The port-443 service stack (documented in the `src/main.rs` module doc):
+The port-443 service stack, outermost first (the composition is in the `:443`
+task in `src/main.rs`):
 
 ```
 TcpListener(:443)
-  -> PeekTlsClientHelloService     // parse ClientHello for every connection
-       -> FingerprintService       // log JA3/JA4/PeetPrint + SNI + source IP
-            -> [HaProxyLayer]      // PROXY-protocol parsing (opt-in)
-                 -> TlsAcceptorLayer   // terminate TLS; fail-closed on bad SNI
-                      -> HttpServer
-                           -> BodyLimitLayer + TimeoutBody
-                                -> UpgradeLayer (HttpUpgradeMatcher)
-                                     -> ProxyService   // Host/SNI check + forward
+  -> [HaProxyLayer]                  // PROXY protocol, opt-in; outside the peeker
+       -> PeekTlsClientHelloService  // parse ClientHello for every connection
+            -> FingerprintService    // log JA3/JA4/PeetPrint + SNI + source IP
+                 -> ConsumeErrLayer + TlsAcceptorLayer  // terminate TLS, fail closed
+                      -> HttpServer::auto
+                           -> TrustedProxiesService    // publish the trusted_proxies list
+                                -> UpgradeLayer        // HTTP upgrade -> raw byte tunnel
+                                     -> BodyLimitLayer // request-body cap
+                                          -> ProxyService   // everything below
 ```
+
+Two ordering facts are easy to get wrong and both matter: the PROXY-protocol
+layer sits *outside* the TLS peeker because the header arrives before the
+ClientHello, and `TrustedProxiesService` sits outside the upgrade layer so a
+handshake that the tunnel re-enters the proxy with still carries the trusted
+list. `ConsumeErrLayer` downgrades TLS-acceptor errors to WARN because for a
+fail-closed proxy a rejected handshake is an expected adversarial outcome, not a
+daemon fault.
 
 Port 80 is a plain-HTTP 301 redirect to `https://` (same host, path, query).
 
-### Request routing (`ProxyService::serve_inner`, `src/proxy.rs:893`)
+The control socket (`--control-socket`, default `/run/cauterp/control.sock`,
+empty disables) is a separate Unix-socket listener: one command line per
+connection, one reply line, dispatch still a placeholder that answers
+`ERR unknown command`. It exists so the admin channel is filesystem-gated from
+the start — never network, never TLS.
 
-1. Resolve the request host (authority) → canonical lowercase, strip trailing
-   `.` via `normalize_domain_name`.
-2. Look up the host in the `backends` map (`HashMap<domain, RouteConfig>`). If
-   not found, consult the `default` catch-all route, then the `service`
-   reserved-domain / `reserve_default` path. No match ⇒ `444` (close, empty
-   body).
-3. Anti-smuggling invariant: if SNI and HTTP `Host`/authority are both present
-   and **disagree**, respond `444` — even for the catch-all and service domains.
-4. `RouteConfig::select_location` picks the **longest matching** `path` prefix
-   (segment-boundary match: `/api` matches `/api` and `/api/...` but **not**
-   `/api-v2`). No match ⇒ `404`.
-5. The matched location's `Action` is either `Proxy` (forward to backend) or
-   `Return` (respond directly with a status + optional redirect `Location`).
+### Request path (`ProxyService::serve_inner` → `serve_inner_with`)
+
+1. **Admission control** (`ratelimit::Limiter`) runs first, before the SNI/authority
+   comparison, routing or any log line about the request: the process-wide and
+   per-IP in-flight permits plus the global per-IP token bucket. A rejection is
+   the configured status with an empty body and no access-log entry, so a flood
+   is stopped at the cheapest possible point.
+2. **SNI** comes from the parsed ClientHello rama stored in `SecureTransport`;
+   the **request authority** is the URI authority when present (h2 `:authority`,
+   h1 absolute-form), else the `Host:` header, both canonicalized through
+   `normalize_domain_name`.
+3. **Anti-smuggling invariant**: if SNI and authority are both present and
+   **disagree**, respond `444` — even for the catch-all and service domains.
+4. **Destination** resolution, in precedence order: the reserved `service`
+   domain (the proxy answers it itself), an exact or wildcard configured domain,
+   the reserved `reserve_default` route, the `default` catch-all; no match ⇒
+   `444` (close, empty body). Rejections log a WARN and produce no access line.
+5. `RouteConfig::select_location` picks the **longest matching** `path` prefix
+   (segment-boundary: `/api` matches `/api` and `/api/...` but **not**
+   `/api-v2`). No match ⇒ `404`, passed through the domain's `error_page` table.
+6. The location's own **`limit_req`** is checked here (the bucket key needs the
+   matched location), then **access control** — `allow`/`deny`, basic auth,
+   `max_body_bytes` — before anything is forwarded and before
+   `strip_forwarded_headers`, because `real_client_ip` still needs the
+   client-supplied `X-Forwarded-For` chain. A denial is a bare `403`/`401`/`413`.
+7. The matched `Action` runs: `Return` (status, redirect or body), `Files`
+   (`crate::files::serve` under the location's root, with `spa`/`autoindex`),
+   or `Proxy`. A proxy request selects a member of the upstream group
+   (`UpstreamGroup::select` — weight, strategy, parked members, and the failing
+   members already tried), rewrites the URI to that member's authority, forwards
+   through the group's pooled client, retries per the group's budget, and maps
+   upstream `500`/`502`/`503`/`504` through `error_page`.
+8. **Access logging** covers proxied requests only, written when the response
+   body finishes (`CountingBody`). A `444`, an admission or access rejection, a
+   `return`, a static response and a service endpoint answer all leave the
+   access log alone and appear as WARN/INFO lines instead.
+
+The reserved service domain's own handlers are `serve_reserved`: `GET /health`,
+`GET /metrics` and `GET /status` (with `metrics_path`/`health_path`
+configurable), the hello page at `/`, `404` elsewhere and `405` for a non-GET on
+a configured endpoint.
 
 ### Fail-closed TLS (`src/tls.rs`, `CertStore::get_config`)
 
 A TLS ClientHello with no SNI, or an SNI with no matching cert on disk, aborts
 the handshake — **no certificate is presented**, no default cert is sent. This
 is the core security property. The `default` config section opts *into* a
-catch-all cert instead. JA3/JA4/PeetPrint are logged for **every** connection,
-including rejected handshakes.
+catch-all cert instead. `client_auth: require` is the third abort path: no
+valid client certificate and the handshake ends before any HTTP request exists.
+JA3/JA4/PeetPrint are logged for **every** connection, including rejected
+handshakes.
 
 ### Hot-reload (SIGHUP)
 
-`SIGHUP` (or `systemctl reload cauterp`) re-reads `config.yaml` + every cert/key
-from disk and atomically swaps the in-memory maps via `ArcSwap`. The reload is
-**all-or-nothing**: if config parse OR any cert load fails, nothing is swapped
-and the old config/certs keep serving. This logic is in the SIGHUP handler in
-`src/main.rs` (around the `signal` block after the server spawn). CLI-arg
-settings (listen addresses, log dir, certs dir, proxy-protocol mode, log format,
-shutdown grace) are **not** hot-reloadable — they require a restart.
+`SIGHUP` (or `systemctl reload cauterp`) re-reads `config.yaml`, every cert/key
+and the basic-auth users files, then atomically swaps the in-memory maps via
+`ArcSwap` — routing, TLS policies, the `limits` limiter, the trusted-proxy list
+and the service config.
+The reload is **all-or-nothing**: if config parse, routing build or any cert load
+fails, nothing is swapped and the old config/certs keep serving; the failure
+names its stage (`config parse`, `routing build`, `cert load`) and path. The
+handler is in `src/main.rs` (the SIGHUP task next to the cert monitor).
+CLI-arg settings (listen addresses, log dir, certs dir, control socket,
+proxy-protocol mode, log format, log retention, timeouts, shutdown grace) are
+**not** hot-reloadable — they require a restart.
+
+A reload costs no interruption but resets every rate-limit bucket and every
+upstream group's balancing and health state, because both are rebuilt from the
+new config. That is the intended reading: state observed under the old config
+says nothing about the new one.
 
 A restart costs a short interruption whose length is the graceful drain
 (`--shutdown-grace-secs`, default 5s): the listener is closed for the whole
