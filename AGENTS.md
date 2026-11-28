@@ -218,9 +218,10 @@ src/tls.rs          CertStore: per-domain cert loading and validation, SNI
 src/proxy.rs        ProxyService: Host/SNI enforcement, nginx-style location
                     matching, access control, `return`/`root` answers, upstream
                     member selection with retries, X-Forwarded-* handling,
-                    HTTP-upgrade tunneling, access-log context, 444/502/504
-                    responses. Location/Return/Action types, resolve_location,
-                    RouteConfig::select_location.
+                    HTTP-upgrade tunneling, access-log context, the `444` close
+                    (a connection-level write gate under TLS: zero response
+                    bytes) and 502/504 responses. Location/Return/Action types,
+                    resolve_location, RouteConfig::select_location.
 src/upstream.rs     UpstreamGroup: weighted round robin, least_conn and ip_hash
                     selection, passive-health parking and the optional
                     health_check probe loop, the retry budget, and the
@@ -301,7 +302,8 @@ from the start — never network, never TLS.
 4. **Destination** resolution, in precedence order: the reserved `service`
    domain (the proxy answers it itself), an exact or wildcard configured domain,
    the reserved `reserve_default` route, the `default` catch-all; no match ⇒
-   `444` (close, empty body). Rejections log a WARN and produce no access line.
+   `444` (close the connection with no response bytes, nginx-style). Rejections
+   log a WARN and produce no access line.
 5. `RouteConfig::select_location` picks the **longest matching** `path` prefix
    (segment-boundary: `/api` matches `/api` and `/api/...` but **not**
    `/api-v2`). No match ⇒ `404`, passed through the domain's `error_page` table.
