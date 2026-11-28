@@ -183,21 +183,44 @@ README "Generating self-signed certs". The `certs/` dir is gitignored.
 ## Module layout
 
 ```
-src/main.rs         Config structs + parse/validate/normalize, CLI (clap),
-                    listeners (:443 TLS, :80 redirect), graceful shutdown,
-                    SIGHUP hot-reload, cert-expiry monitor, FingerprintService
-                    wiring. Most tests live here (config parsing/validation).
-src/tls.rs          CertStore: load per-domain certs, SNI resolution,
-                    fail-closed handshake (DynamicConfigProvider), cert-expiry
-                    checking. ArcSwap-backed for hot-reload.
-src/proxy.rs        ProxyService: Host/SNI enforcement, request forwarding,
-                    nginx-style location matching, X-Forwarded-* handling,
+src/main.rs         Config structs + parse/validate/normalize, the closed-schema
+                    error reporting and `--dump-config`, CLI (clap), listeners
+                    (:443 TLS, :80 redirect), graceful shutdown, SIGHUP
+                    hot-reload, cert-expiry monitor, and the wiring of every
+                    module below. Config parsing/validation tests.
+src/tls.rs          CertStore: per-domain cert loading and validation, SNI
+                    resolution (exact name, then longest wildcard suffix),
+                    per-domain TLS policy, fail-closed handshake
+                    (DynamicConfigProvider), cert-expiry checking.
+                    ArcSwap-backed for hot-reload.
+src/proxy.rs        ProxyService: Host/SNI enforcement, nginx-style location
+                    matching, access control, `return`/`root` answers, upstream
+                    member selection with retries, X-Forwarded-* handling,
                     HTTP-upgrade tunneling, access-log context, 444/502/504
-                    responses. Location/RouteConfig/Action types + their tests.
+                    responses. Location/Return/Action types, resolve_location,
+                    RouteConfig::select_location.
+src/upstream.rs     UpstreamGroup: weighted round robin, least_conn and ip_hash
+                    selection, passive-health parking, the retry budget, and the
+                    per-group upstream_tls client. Selection is a pure decision
+                    over the group state with the clock injected.
+src/access.rs       Per-location allow/deny, basic auth (constant-time digests),
+                    max_body_bytes, add_header, and real_client_ip — the
+                    trusted_proxies X-Forwarded-For walk, published to the whole
+                    request path by TrustedProxiesService.
+src/ratelimit.rs    Limiter: process-wide and per-IP concurrency caps plus the
+                    token buckets behind `limits.rate` and a location's
+                    `limit_req`, kept in bounded shards.
+src/files.rs        `root` locations: traversal-safe resolution under the root,
+                    index/spa/autoindex, conditional and range responses, and the
+                    `error_page` bodies.
+src/metrics.rs      Process-wide atomic counters with bounded label cardinality,
+                    the Prometheus exposition at /metrics and the /status JSON.
+src/control.rs      The Unix control socket: one command line per connection,
+                    one reply line, dispatch still a placeholder.
 src/fingerprint.rs  JA3/JA4/PeetPrint extraction from ClientHello + logging.
                     Single public function: log_fingerprint.
 src/logging.rs      tracing subscriber init, daily-rotating access.log +
-                    error.log, gzip archival of old logs.
+                    error.log (text/json/combined), gzip archival and retention.
 ```
 
 ## Architecture and control flow
