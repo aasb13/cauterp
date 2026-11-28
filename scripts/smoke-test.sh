@@ -30,6 +30,10 @@ fi
 for tool in curl openssl python3; do
   command -v "$tool" >/dev/null || fail setup "$tool is required"
 done
+# Without HTTP/2 in curl the h2 assertions below would pass vacuously instead of
+# failing, so a curl that cannot speak h2 is a setup error, not a skip.
+curl --version | grep -qw HTTP2 \
+  || fail setup "curl has no HTTP/2 support, which the ALPN assertions need"
 
 WORK="$(mktemp -d)"
 PROXY_PID=""
@@ -324,5 +328,19 @@ assert_status "max_body_bytes rejects a declared body over the cap" 413 \
   "$A/small" --data '0123456789'
 assert_header "add_header also applies to the 413 denial" \
   "$A/small" "x-frame-options: DENY" --data '0123456789'
+
+# ALPN offers h2 ahead of http/1.1 by default, so a client that asks for h2 must
+# get it and a request on that connection must be served as h2 — a downgrade to
+# http/1.1 here would silently halve the concurrency the listener advertises.
+alpn="$(tls_handshake -alpn h2 -servername app.test)" \
+  || fail alpn "s_client failed for app.test with ALPN h2"
+case "$alpn" in
+  *"ALPN protocol: h2"*) ok "ALPN selects h2 for a client that offers it" ;;
+  *) fail alpn "the server did not select h2: $alpn" ;;
+esac
+version="$(curl_https --http2 -o /dev/null -w '%{http_version}' "$A/")" \
+  || fail http2 "curl failed for $A/"
+[ "$version" = 2 ] || fail http2 "expected HTTP/2 from $A/, got HTTP/$version"
+ok "an h2 request is served over HTTP/2"
 
 printf 'smoke test passed\n'
