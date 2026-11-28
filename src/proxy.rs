@@ -2777,6 +2777,11 @@ fn close_444() -> Response {
 #[derive(Debug, Clone)]
 pub struct SilentClose(Arc<AtomicBool>);
 
+/// The marker is what lets the connection's extension store carry this type at
+/// all: rama stores by `TypeId`, and a type the store cannot accept is invisible
+/// to `get_ref` on the request.
+impl rama::extensions::Extension for SilentClose {}
+
 impl SilentClose {
     fn trip(&self) {
         // Release/Acquire rather than Relaxed: the flag is what tells the
