@@ -81,6 +81,7 @@ domains:
       - { path: /, proxy_pass: "http://127.0.0.1:$PORT1" }
       - { path: /gone, return: 404 }
       - { path: /headers, proxy_pass: "http://127.0.0.1:$PORT1", add_header: { X-Frame-Options: DENY } }
+      - { path: /small, proxy_pass: "http://127.0.0.1:$PORT1", max_body_bytes: 4, add_header: { X-Frame-Options: DENY } }
       - { path: /two, proxy_pass: "http://127.0.0.1:$PORT2" }
       - { path: /forbidden, return: 403 }
       - { path: /direct, return: { status: 200, body: "direct-body\n", content_type: text/plain } }
@@ -302,5 +303,13 @@ assert_header "error_page content type comes from the .html extension" \
 # is never trusted to supply a policy header of its own.
 assert_body "add_header leaves the proxied body alone" "headers-ok" "$A/headers"
 assert_header "add_header on a proxied response" "$A/headers" "x-frame-options: DENY"
+
+# max_body_bytes refuses a declared body over the cap before anything reaches
+# the backend, and the location's add_header still applies to that denial — the
+# 413 is the proxy's own response, not a pass-through.
+assert_status "max_body_bytes rejects a declared body over the cap" 413 \
+  "$A/small" --data '0123456789'
+assert_header "add_header also applies to the 413 denial" \
+  "$A/small" "x-frame-options: DENY" --data '0123456789'
 
 printf 'smoke test passed\n'
