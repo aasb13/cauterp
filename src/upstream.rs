@@ -32,24 +32,37 @@
 //! the bottom of this file do. The clock is a parameter, never `Instant::now()`
 //! inside the decision, so a park/cooldown sequence is deterministic in a test.
 //!
-//! ## Passive health, not active probes
+//! ## Health: passive by default, probed on request
 //!
-//! cauterp never sends health-check traffic of its own: a member is judged only
-//! by the requests it is asked to serve. [`FAILURES_BEFORE_PARK`] consecutive
-//! transport failures park a member (it is skipped) for a second, and each
-//! further park doubles that up to [`PARK_MAX`]; one success resets the member
-//! entirely. Parking is a *selection* bias, never a hard failure: when every
-//! member is parked the group serves the least-failed one, because a proxy that
-//! answers 502 while a possibly-healthy backend exists is worse than a proxy
-//! that tries.
+//! Without a `health_check` table on the location, cauterp sends no
+//! health-check traffic of its own: a member is judged only by the requests it
+//! is asked to serve. [`FAILURES_BEFORE_PARK`] consecutive transport failures
+//! park a member (it is skipped) for a second, and each further park doubles
+//! that up to [`PARK_MAX`]; one success resets the member entirely. Parking is
+//! a *selection* bias, never a hard failure: when every member is parked the
+//! group serves the least-failed one, because a proxy that answers 502 while a
+//! possibly-healthy backend exists is worse than a proxy that tries.
+//!
+//! A location that configures `health_check` adds a probe loop on top of that
+//! same record instead of a second one: every verdict goes through
+//! [`UpstreamGroup::apply_probe`] into the member's existing [`Health`], so a
+//! failed probe advances the streak a failed request would have advanced and a
+//! passing probe unwinds it through [`UpstreamGroup::note_success`]. Only the
+//! park differs — a probe-written park lasts exactly one interval, because the
+//! loop is its own clock and re-decides the member at the next round, where the
+//! passive 1s..30s doubling exists for a stream of requests that must be told
+//! apart from each other.
 
 use std::fmt;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
+use rama::Service;
 use rama::error::BoxError;
+use rama::http::{Body, Method, Request, Version, header};
+use rama::rt::Executor;
 use serde::Deserialize;
 
 use crate::proxy::BackendClient;
@@ -73,6 +86,85 @@ const PARK_BASE_SECS: u64 = 1;
 /// Longest a member is ever parked. A backend that comes back is picked up
 /// within half a minute without an operator doing anything.
 const PARK_MAX: Duration = Duration::from_secs(30);
+
+/// Marks probe traffic in the backend's own access log, so an operator who sees
+/// it does not read a health check as a client request that came from nowhere.
+const HEALTH_CHECK_USER_AGENT: &str = concat!(
+    "cauterp/",
+    env!("CARGO_PKG_VERSION"),
+    " (upstream health check)"
+);
+
+/// A location's `health_check` table after validation: what cauterp probes, how
+/// often, and how many consecutive failures take a member out of rotation.
+///
+/// A spec, not a health record: the probe loop reads it and every verdict lands
+/// in the member's existing [`Health`], so the group keeps exactly one notion of
+/// how each member is doing no matter which side reported it.
+#[derive(Debug, Clone)]
+pub struct ProbeSpec {
+    /// Absolute request path for the probe (`/` by default).
+    pub path: String,
+    /// Time between rounds, and the length of a park a failed probe writes, so a
+    /// parked member is skipped exactly until the next round re-decides it.
+    pub interval: Duration,
+    /// Deadline for one probe.
+    pub timeout: Duration,
+    /// Consecutive failed probes that park a member.
+    pub unhealthy_after: u32,
+}
+
+impl ProbeSpec {
+    /// Validate a raw `health_check` table at config load, where the error names
+    /// the location instead of surfacing from a background task later.
+    pub(crate) fn from_config(cfg: &crate::HealthCheckConfig) -> Result<Self, BoxError> {
+        let path = cfg.path.trim();
+        if !path.starts_with('/') {
+            return Err(format!(
+                "location health_check: path must be absolute (start with `/`): {:?}",
+                cfg.path
+            )
+            .into());
+        }
+        // A query has no meaning on a health probe and would be silently
+        // forwarded, so it is a config error rather than an odd request.
+        if path.contains('?') || path.contains('#') {
+            return Err(format!(
+                "location health_check: path must not carry a query or fragment: {:?}",
+                cfg.path
+            )
+            .into());
+        }
+        if cfg.interval == 0 {
+            return Err("location health_check: interval must be at least 1 second".into());
+        }
+        if cfg.timeout == 0 {
+            return Err("location health_check: timeout must be at least 1 second".into());
+        }
+        if cfg.unhealthy_after == 0 {
+            return Err("location health_check: unhealthy_after must be at least 1".into());
+        }
+        Ok(Self {
+            path: path.to_string(),
+            interval: Duration::from_secs(cfg.interval),
+            timeout: Duration::from_secs(cfg.timeout),
+            unhealthy_after: cfg.unhealthy_after,
+        })
+    }
+}
+
+/// The verdict of one probe.
+///
+/// nginx's default `match`, chosen deliberately: 2xx and 3xx are healthy, and a
+/// transport error, a deadline miss or any 4xx/5xx is a failure. A `404` on a
+/// health path is a misconfiguration, and a member that answers it is not
+/// healthy — reading "something answered" as success would hide exactly the
+/// mistake an operator needs to see.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProbeOutcome {
+    Healthy,
+    Unhealthy,
+}
 
 /// How a group spreads requests across its members.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
@@ -220,8 +312,10 @@ pub struct UpstreamMember {
 /// What passive health knows about one member.
 #[derive(Debug, Default)]
 struct Health {
-    /// Transport failures since the last success. `≥ FAILURES_BEFORE_PARK`
-    /// means the member is parked.
+    /// Failures since the last success, whether a request attempt or a probe
+    /// reported them. The streak is shared so one number decides parking;
+    /// `≥ FAILURES_BEFORE_PARK` always parks, and a configured
+    /// [`ProbeSpec::unhealthy_after`] can park it sooner.
     consecutive_failures: u32,
     /// How many times the member has been parked in a row; drives the doubling.
     park_level: u32,
@@ -265,6 +359,9 @@ pub struct UpstreamGroup {
     retries: u8,
     /// Resolved `upstream_tls` table, `None` when the location has none.
     tls: Option<UpstreamTls>,
+    /// Resolved `health_check` table, `None` when the location wants no probes.
+    /// Its presence is what tells [`UpstreamGroup::spawn_probe`] there is work.
+    probe: Option<ProbeSpec>,
     /// Position in the weighted round-robin cycle. `Relaxed` suffices: the
     /// cursor only has to make progress, it synchronizes nothing else.
     cursor: AtomicUsize,
@@ -292,6 +389,7 @@ impl fmt::Debug for UpstreamGroup {
             .field("strategy", &self.strategy)
             .field("retries", &self.retries)
             .field("tls", &self.tls)
+            .field("probe", &self.probe)
             .finish_non_exhaustive()
     }
 }
@@ -326,6 +424,7 @@ impl UpstreamGroup {
         strategy: Strategy,
         retries: u8,
         tls: Option<UpstreamTls>,
+        probe: Option<ProbeSpec>,
     ) -> Result<Self, BoxError> {
         if members.is_empty() {
             return Err("location upstreams: at least one upstream member is required".into());
@@ -356,10 +455,18 @@ impl UpstreamGroup {
             strategy,
             retries,
             tls,
+            probe,
             cursor: AtomicUsize::new(0),
             pooled: OnceLock::new(),
             upgrade: OnceLock::new(),
         })
+    }
+
+    /// The probe plan for this group, `None` when the location configured no
+    /// `health_check`. Whoever builds a routing snapshot reads it to decide
+    /// which groups need a probe loop.
+    pub fn probe_spec(&self) -> Option<&ProbeSpec> {
+        self.probe.as_ref()
     }
 
     /// How many retries the location allows (attempts after the first).
@@ -459,6 +566,41 @@ impl UpstreamGroup {
                 Duration::from_secs(PARK_BASE_SECS << health.park_level.min(5)).min(PARK_MAX);
             health.parked_until = Some(now + park);
             health.park_level = health.park_level.saturating_add(1);
+        }
+    }
+
+    /// Feed one probe verdict into a member's health.
+    ///
+    /// Deliberately the same record the request path writes: a passing probe
+    /// goes through [`UpstreamGroup::note_success`], so it clears the streak, the
+    /// park level *and* a passive park exactly like a request that reached the
+    /// member. A failing probe advances the shared streak and, at
+    /// [`ProbeSpec::unhealthy_after`], parks the member for one interval.
+    ///
+    /// Two deliberate departures from [`UpstreamGroup::note_transport_failure`]:
+    /// the park is `now + interval` instead of the 1s..30s doubling (the probe
+    /// loop re-decides the member at its next round, so a longer park is dead
+    /// time and a shorter one proves nothing), and `total_failures` is left
+    /// alone — that counter measures the requests a member failed to serve and
+    /// is the tie-breaker when every member is parked.
+    pub fn apply_probe(&self, idx: usize, outcome: ProbeOutcome, now: Instant) {
+        if outcome == ProbeOutcome::Healthy {
+            return self.note_success(idx);
+        }
+        let Some(spec) = &self.probe else {
+            // Unreachable through the probe loop (it only runs for a group with
+            // a spec); a no-op keeps a stray call from inventing health state.
+            return;
+        };
+        let mut health = self.members[idx].health();
+        health.consecutive_failures = health.consecutive_failures.saturating_add(1);
+        let already_parked = health.parked_until.is_some_and(|until| now < until);
+        if !already_parked && health.consecutive_failures >= spec.unhealthy_after {
+            health.parked_until = Some(now + spec.interval);
+            // A probe park is not part of the passive ladder: the next passive
+            // park should still start at 1s rather than inherit a level from a
+            // clock the requests never saw.
+            health.park_level = 0;
         }
     }
 
@@ -585,6 +727,105 @@ impl UpstreamGroup {
     }
 }
 
+/// Start the probe loop for a group that configured a `health_check`.
+///
+/// Called once per group per config generation, from the route map being built
+/// in `main.rs` — never from `proxy::resolve_location`, which is a pure function
+/// the config tests call with no runtime to spawn on.
+///
+/// The loop holds a [`Weak`] on purpose. A generation ends when a SIGHUP swaps
+/// the routing map, which drops the only strong reference; the failed upgrade is
+/// then the whole mechanism that stops the old generation's probes. A
+/// cancellation token would need a registry of live tokens plus a cancel on
+/// every swap to say what ownership already says.
+pub fn spawn_probe(exec: &Executor, shared: BackendClient, group: &Arc<UpstreamGroup>) {
+    let Some(spec) = group.probe_spec().cloned() else {
+        return;
+    };
+    let weak = Arc::downgrade(group);
+    exec.spawn_cancellable_task(async move { probe_loop(weak, spec, shared).await });
+}
+
+/// Probe every member once per interval until the group generation is gone.
+///
+/// Rounds are sequential and start one interval after the generation becomes
+/// active: passive health already covers the first requests, and a burst of
+/// probes at startup would only compete with them. A member that answers slowly
+/// delays the round rather than stacking a second one on top of it.
+async fn probe_loop(weak: Weak<UpstreamGroup>, spec: ProbeSpec, shared: BackendClient) {
+    loop {
+        tokio::time::sleep(spec.interval).await;
+        let Some(group) = weak.upgrade() else {
+            return;
+        };
+        // The group's own client, so an https member is probed with the
+        // `upstream_tls` settings its requests are sent with; a group with no
+        // TLS table uses the caller's pooled client.
+        let client = match group.pooled_client(&shared) {
+            Ok(client) => BackendClient::clone(client),
+            Err(error) => {
+                tracing::error!(
+                    error = %error,
+                    members = group.member_count(),
+                    "health check: cannot build the backend client; stopping probes for this group",
+                );
+                return;
+            }
+        };
+        for idx in 0..group.member_count() {
+            let outcome = probe_member(&group, &client, idx, &spec).await;
+            group.apply_probe(idx, outcome, Instant::now());
+        }
+    }
+}
+
+/// Send one `GET` to member `idx` at the configured path and judge it.
+async fn probe_member(
+    group: &UpstreamGroup,
+    client: &BackendClient,
+    idx: usize,
+    spec: &ProbeSpec,
+) -> ProbeOutcome {
+    let scheme = if group.https(idx) { "https" } else { "http" };
+    let authority = group.authority(idx);
+    // The member's own authority, not the public domain: the probe asks the
+    // backend this group would connect to, which is exactly the thing whose
+    // health is in question.
+    let built = Request::builder()
+        .method(Method::GET)
+        .version(Version::HTTP_11)
+        .header(header::HOST, authority)
+        .header(header::USER_AGENT, HEALTH_CHECK_USER_AGENT)
+        .body(Body::empty());
+    let (Ok(mut request), Ok(uri)) = (
+        built,
+        format!("{scheme}://{authority}{}", spec.path).parse(),
+    ) else {
+        tracing::warn!(
+            member = %authority,
+            path = %spec.path,
+            "health check: cannot build the probe request",
+        );
+        return ProbeOutcome::Unhealthy;
+    };
+    *request.uri_mut() = uri;
+    // No replay for a probe: a stale pooled connection that fails here will be
+    // gone from the pool, and the next round's fresh connection is the retry.
+    // The deadline is per probe, which is why it does not share the request
+    // path's whole-sequence backend budget.
+    match tokio::time::timeout(spec.timeout, client.serve(request)).await {
+        Ok(Ok(response)) => {
+            let status = response.status();
+            if status.is_success() || status.is_redirection() {
+                ProbeOutcome::Healthy
+            } else {
+                ProbeOutcome::Unhealthy
+            }
+        }
+        Ok(Err(_)) | Err(_) => ProbeOutcome::Unhealthy,
+    }
+}
+
 /// Increments a member's in-flight count on creation and decrements it on drop,
 /// so a cancelled or failed request cannot leak a slot and make `least_conn`
 /// believe a dead member is busy forever.
@@ -639,7 +880,23 @@ mod tests {
             .iter()
             .map(|(authority, weight)| UpstreamMember::new(false, authority.to_string(), *weight))
             .collect();
-        UpstreamGroup::new(members, strategy, 0, None).expect("valid group")
+        UpstreamGroup::new(members, strategy, 0, None, None).expect("valid group")
+    }
+
+    /// A two-member plain-HTTP group that is actively probed every
+    /// `interval_secs` and parks a member after `unhealthy_after` failures.
+    fn probed_group(unhealthy_after: u32, interval_secs: u64) -> UpstreamGroup {
+        let members = [("a:80", 1), ("b:80", 1)]
+            .iter()
+            .map(|(authority, weight)| UpstreamMember::new(false, authority.to_string(), *weight))
+            .collect();
+        let spec = ProbeSpec {
+            path: "/healthz".into(),
+            interval: Duration::from_secs(interval_secs),
+            timeout: Duration::from_secs(2),
+            unhealthy_after,
+        };
+        UpstreamGroup::new(members, Strategy::RoundRobin, 0, None, Some(spec)).expect("valid group")
     }
 
     fn selection<'a>(now: Instant, exclude: &'a [usize]) -> Selection<'a> {
@@ -861,12 +1118,13 @@ mod tests {
 
     #[test]
     fn group_validation_rejects_bad_shapes() {
-        assert!(UpstreamGroup::new(vec![], Strategy::RoundRobin, 0, None).is_err());
+        assert!(UpstreamGroup::new(vec![], Strategy::RoundRobin, 0, None, None).is_err());
 
         let zero_weight = UpstreamGroup::new(
             vec![UpstreamMember::new(false, "a:80".into(), 0)],
             Strategy::RoundRobin,
             0,
+            None,
             None,
         );
         assert!(zero_weight.is_err());
@@ -875,6 +1133,7 @@ mod tests {
             vec![UpstreamMember::new(false, "a:80".into(), 1)],
             Strategy::RoundRobin,
             MAX_RETRIES + 1,
+            None,
             None,
         );
         assert!(too_many_retries.is_err());
@@ -891,6 +1150,7 @@ mod tests {
                 client_cert: None,
                 client_key: None,
             }),
+            None,
         );
         assert!(tls_without_https.is_err());
 
@@ -906,6 +1166,7 @@ mod tests {
                 client_cert: None,
                 client_key: None,
             }),
+            None,
         );
         assert!(ca_without_verify.is_err());
 
@@ -921,6 +1182,7 @@ mod tests {
                 client_cert: Some("/etc/cauterp/client.pem".into()),
                 client_key: None,
             }),
+            None,
         );
         assert!(half_mtls.is_err());
 
@@ -936,7 +1198,117 @@ mod tests {
                 client_cert: None,
                 client_key: None,
             }),
+            None,
         );
         assert!(bad_server_name.is_err());
+    }
+
+    #[test]
+    fn probe_failures_park_only_at_the_configured_streak() {
+        let g = probed_group(3, 5);
+        let now = Instant::now();
+        for _ in 0..2 {
+            g.apply_probe(0, ProbeOutcome::Unhealthy, now);
+        }
+        assert_eq!(
+            g.eligible_at(now),
+            vec![0, 1],
+            "two failures of the three configured must not park a member"
+        );
+
+        g.apply_probe(0, ProbeOutcome::Unhealthy, now);
+        assert_eq!(
+            g.eligible_at(now),
+            vec![1],
+            "the third consecutive failed probe parks the member"
+        );
+        assert_eq!(
+            g.select(&selection(now, &[])),
+            Some(1),
+            "a probe-parked member is skipped by selection like a passive park"
+        );
+    }
+
+    #[test]
+    fn a_healthy_probe_restarts_the_probe_streak() {
+        let g = probed_group(3, 5);
+        let now = Instant::now();
+        for _ in 0..2 {
+            g.apply_probe(0, ProbeOutcome::Unhealthy, now);
+        }
+        g.apply_probe(0, ProbeOutcome::Healthy, now);
+        for _ in 0..2 {
+            g.apply_probe(0, ProbeOutcome::Unhealthy, now);
+        }
+        assert_eq!(
+            g.eligible_at(now),
+            vec![0, 1],
+            "a passing probe resets the streak exactly like a successful request"
+        );
+
+        g.apply_probe(0, ProbeOutcome::Unhealthy, now);
+        assert_eq!(g.eligible_at(now), vec![1]);
+    }
+
+    #[test]
+    fn a_healthy_probe_clears_a_passive_park() {
+        let g = probed_group(3, 5);
+        let now = Instant::now();
+        for _ in 0..FAILURES_BEFORE_PARK {
+            g.note_transport_failure(0, now);
+        }
+        assert_eq!(g.eligible_at(now), vec![1]);
+
+        g.apply_probe(0, ProbeOutcome::Healthy, now);
+        assert_eq!(
+            g.eligible_at(now),
+            vec![0, 1],
+            "one good probe unparks exactly like one good request"
+        );
+    }
+
+    #[test]
+    fn a_probe_park_expires_at_the_next_probe_round() {
+        let g = probed_group(2, 5);
+        let start = Instant::now();
+        for _ in 0..2 {
+            g.apply_probe(0, ProbeOutcome::Unhealthy, start);
+        }
+        assert_eq!(g.eligible_at(start), vec![1]);
+        assert_eq!(
+            g.eligible_at(start + Duration::from_secs(4)),
+            vec![1],
+            "a probe park holds for the interval, not the passive 1s"
+        );
+        assert_eq!(
+            g.eligible_at(start + Duration::from_secs(5)),
+            vec![0, 1],
+            "the next round is when the probe decides the member again"
+        );
+    }
+
+    #[test]
+    fn a_probe_park_leaves_the_passive_park_ladder_alone() {
+        let g = probed_group(2, 5);
+        let start = Instant::now();
+        for _ in 0..2 {
+            g.apply_probe(0, ProbeOutcome::Unhealthy, start);
+        }
+
+        // The probe park expires at the next round; a passive park from there
+        // must start the doubling at 1s instead of inheriting a park level.
+        let next_round = start + Duration::from_secs(5);
+        for _ in 0..FAILURES_BEFORE_PARK {
+            g.note_transport_failure(0, next_round);
+        }
+        assert!(
+            g.eligible_at(next_round + Duration::from_millis(999))
+                .is_empty()
+        );
+        assert_eq!(
+            g.eligible_at(next_round + Duration::from_secs(1)),
+            vec![0, 1],
+            "the first passive park after a probe park lasts 1s"
+        );
     }
 }

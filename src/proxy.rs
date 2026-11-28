@@ -88,7 +88,7 @@ use crate::logging::{self, AccessLine};
 use crate::ServiceConfig;
 use crate::access::{self, AccessControl};
 use crate::metrics::{self, RejectReason, UpstreamError};
-use crate::upstream::{Selection, Strategy, UpstreamGroup, UpstreamMember, UpstreamTls};
+use crate::upstream::{ProbeSpec, Selection, Strategy, UpstreamGroup, UpstreamMember, UpstreamTls};
 
 /// Resolve the client IP for a proxied request: prefer the PROXY-protocol
 /// address (a `Forwarded` extension inserted by rama's HaProxy layer, when
@@ -139,9 +139,9 @@ fn request_id_of(req: &Request) -> &str {
 ///   - `return: { status: 301, location: "https://elsewhere/" }` answers
 ///     with a redirect — nginx's `return 301 https://elsewhere/;`.
 ///
-/// `strategy`, `retries` and `upstream_tls` are location-level settings for the
-/// upstream group; they are meaningless on a `return` location and are rejected
-/// there. See [`crate::upstream`] for what each of them does.
+/// `strategy`, `retries`, `upstream_tls` and `health_check` are location-level
+/// settings for the upstream group; they are meaningless on a `return` location
+/// and are rejected there. See [`crate::upstream`] for what each of them does.
 ///
 /// `path` defaults to `/` (matches everything) when omitted. Matching is a
 /// segment-boundary prefix match (longest wins): `/api` matches `/api` and
@@ -189,6 +189,13 @@ pub struct Location {
     /// anchors, SNI override, and a client certificate.
     #[serde(default)]
     pub upstream_tls: Option<UpstreamTls>,
+    /// Optional active health check: cauterp probes every member itself instead
+    /// of waiting for real traffic to fail. Only valid beside
+    /// [`Location::upstreams`] — a single `proxy_pass` backend has nothing to
+    /// fail over to, so a probe there could only park the member the location
+    /// depends on. See [`crate::upstream::ProbeSpec`].
+    #[serde(default)]
+    pub health_check: Option<crate::HealthCheckConfig>,
     /// Answer the request directly (no backend) — nginx's `return`. Either a
     /// bare status code (`return: 404`), a body table
     /// (`return: { status: 200, body: "ok\n", content_type: "text/plain" }`),
@@ -347,6 +354,9 @@ pub enum Action {
 ///   - the group as a whole is usable: at least one member, weights >= 1,
 ///     `retries` within the cap, and no `upstream_tls` table without an `https`
 ///     member (see [`crate::upstream::UpstreamGroup::new`]);
+///   - `health_check` appears only beside `upstreams`, and resolves into a
+///     usable probe plan: an absolute path with no query, a positive interval
+///     and timeout, and at least one failure before parking;
 ///   - `return` statuses are valid HTTP status codes (100-599), and a `body`
 ///     only comes with a 2xx-5xx status;
 ///   - a `root` is absolute, and `index` / `spa` / `autoindex` appear only
@@ -403,6 +413,17 @@ pub fn resolve_location(
         (None, None) => None,
     };
 
+    // A probe needs a group to choose between: beside `proxy_pass`, `return` or
+    // `root` there is nothing to fail over to, so the table is a mistake rather
+    // than a no-op.
+    if loc.health_check.is_some() && loc.upstreams.is_none() {
+        return Err(
+            "location: `health_check` is only valid on a location with `upstreams` \
+             (there is no group to probe beside `proxy_pass`, `return` or `root`)"
+                .into(),
+        );
+    }
+
     let action = match (members, &loc.return_) {
         (Some(members), None) => Action::Proxy {
             group: Arc::new(UpstreamGroup::new(
@@ -410,6 +431,10 @@ pub fn resolve_location(
                 loc.strategy.unwrap_or_default(),
                 loc.retries.unwrap_or(0),
                 loc.upstream_tls.clone(),
+                loc.health_check
+                    .as_ref()
+                    .map(ProbeSpec::from_config)
+                    .transpose()?,
             )?),
         },
         (None, Some(ret)) => match ret {
