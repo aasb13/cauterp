@@ -6,58 +6,141 @@ fail-closed TLS-terminating reverse proxy built on the
 
 ## Config schema (nginx-style `locations`)
 
-The config schema was rewritten in commit `1b6f981` ("Remove deepseek slop")
-from a `backend`/`[[domains.routes]]`/`[domains.backend_tls]` schema to an
-**nginx-style `locations` schema**; the file format is YAML (`config.yaml`,
-parsed with `serde_norway`). The README, `config.yaml`, and
-`DEFAULT_CONFIG` constant now all reflect the current schema. If you change the
-schema, update **all four**: the `DomainConfig`/`DefaultConfig`/`ServiceConfig`
-structs in `src/main.rs`, the `DEFAULT_CONFIG` constant, the committed
-`config.yaml`, **and** the README.
+The schema is the nginx-shaped `locations` one introduced in commit `1b6f981`
+(replacing `backend` / `[[domains.routes]]` / `[domains.backend_tls]`). The file
+is YAML (`config.yaml`, parsed with `serde_norway`). `config.yaml` in the repo
+root is the **annotated canonical reference**: it documents every section, its
+defaults and the reason each knob exists. Read it before this list.
+
+If you change the schema, update **all four places together**: the config
+structs (`Config`/`DomainConfig`/`DefaultConfig`/`ServiceConfig` in
+`src/main.rs`, plus `proxy::Location`, `upstream::UpstreamTls`,
+`tls::DomainTlsConfig`, `ratelimit::Limits`/`LimitReq`,
+`access::BasicAuthConfig` in their feature modules), the `DEFAULT_CONFIG`
+constant in `src/main.rs`, the committed `config.yaml`, and the README.
 
 ```yaml
+trusted_proxies: ["127.0.0.1/32"]          # optional: believe X-Forwarded-For from these peers
+limits:                                    # optional admission control, counted in in-flight requests
+  max_connections: 5000
+  connections_per_ip: 200
+  rate: { rps: 100, burst: 200 }
+
 domains:
-  - name: example.local
-    locations:
-      - proxy_pass: "http://127.0.0.1:8080"   # or "https://host:port" for TLS
-        # path defaults to "/" when omitted
-      # OR a direct answer:
-      #   return: 404                                    # bare status, empty body
-      #   return: { status: 301, location: "https://elsewhere/" }   # redirect
-
   - name: app.example.com
-    forward_host: true                        # opt-in X-Forwarded-Host
-    forward_port: true                        # opt-in X-Forwarded-Port (=443)
+    forward_host: true                     # opt-in X-Forwarded-Host
+    forward_port: true                     # opt-in X-Forwarded-Port (=443)
+    error_page: { "404": /srv/www/404.html }   # status -> absolute file
+    tls:                                   # per-domain TLS policy
+      min_version: "1.2"                   # or "1.3"
+      alpn: ["h2", "http/1.1"]
+      client_auth: require                 # none | request | require
+      client_ca: /etc/cauterp/client-ca.pem
     locations:
-      - path: /api                            # segment-boundary prefix match
-        proxy_pass: "https://10.0.0.5:8443"
+      - path: /api                         # segment-boundary prefix; defaults to "/"
+        upstreams:                         # or `proxy_pass: "http://host:port"` for one member
+          - proxy_pass: "http://10.0.0.1:8080"
+            weight: 3
+          - proxy_pass: "https://10.0.0.2:8443"
+        strategy: round_robin              # round_robin | least_conn | ip_hash
+        retries: 1                         # 0..=5, replayable requests only
+        upstream_tls:                      # applies to the https:// members
+          verify: true
+          trusted_ca: /etc/cauterp/ca.pem
+          server_name: backend.internal
+          client_cert: /etc/cauterp/client.pem
+          client_key: /etc/cauterp/client.key
       - path: /admin
-        return: 403
+        return: 403                        # or { status: 301, location: ... }
+                                           # or { status: 200, body: ..., content_type: ... }
+      - path: /static
+        root: /srv/www/site                # root + index/spa/autoindex
 
-default:                                      # optional catch-all host
+default:                                   # optional catch-all host
   locations:
     - proxy_pass: "http://127.0.0.1:9999"
 
-service:                                      # optional reserved domain (proxy answers itself)
+service:                                   # optional reserved domain (proxy answers itself)
   name: service.local
   reserve_default: false
+  metrics: true
+  metrics_path: /metrics
+  health_path: /health
 ```
 
 Key points about the current schema:
 
-- **No `backend` field.** A domain with no `locations` is valid but
-  answers `404` for every path (like nginx with no `location` block).
-- **No `routes` / `path_prefix`.** Use an entry under `locations` with
-  `path` (defaults to `/`).
-- **No upstream-TLS sub-table.** Upstream TLS is selected purely by
-  the `proxy_pass` URL scheme (`https://`). The old `verify`/`trusted_ca`/
-  `server_name`/`client_cert`/`client_key` knobs were **removed entirely** — all
-  `https://` backends now use `TlsClientConfig::default_http()` (system roots,
-  verification on, no mTLS, no SNI override). If you need to re-add any of those
-  knobs, the place is `build_backend_client` in `src/proxy.rs:485`.
-- **No `#[serde(deny_unknown_fields)]`** on config structs. This means typos in
-  config keys are silently ignored — be aware when debugging "my config has no
-  effect" reports.
+- **The schema is closed.** The top level, each `domains` entry, `default`,
+  `service`, a `locations` entry and its `return` carry
+  `#[serde(deny_unknown_fields)]`, so a typo such as `proxy_pas` is a startup
+  error naming the field, its line and the accepted alternatives — not a
+  silently ignored key (see `docs/config.md`). Validation collects every problem
+  in one pass, each prefixed with the entry it is about
+  (`domains[2] "app.example.com": locations[1]: ...`), because a config is fixed
+  in one edit, not one restart per mistake.
+- **Exactly one action per location**: `proxy_pass` (one backend), `upstreams`
+  (a group), `return` (a direct answer) or `root` (static files). Any other
+  combination, and any of `strategy`/`retries`/`upstream_tls` on a non-upstream
+  location, is a config error.
+- **Path matching** is a segment-boundary prefix match, longest wins: `/api`
+  matches `/api` and `/api/...` but not `/api-v2`. A path matching no location
+  answers `404`. Request paths are forwarded unchanged — no rewrite, no regex,
+  no query-string routing.
+- **Upstream balancing**: `weight` shares the round-robin cycle; `strategy` is
+  `round_robin` (default), `least_conn` or `ip_hash`; `retries` (`upstream::MAX_RETRIES`
+  = 5) retries a transport failure on a different member, but only for an
+  idempotent request whose body is complete — a POST is never replayed. Three
+  consecutive transport failures park a member for 1s, doubling to 30s; one
+  success resets it, and a fully parked group still serves its least-failed
+  member. A stale pooled connection is replayed once regardless of `retries`.
+- **`upstream_tls`** applies to `https://` members only, and every field is
+  optional: verification is on against the system roots by default,
+  `trusted_ca` adds anchors (additive), `server_name` overrides the SNI and
+  certificate name, and `client_cert`/`client_key` (which must be set together)
+  enable mTLS. A table with no `https` member, or `trusted_ca` beside
+  `verify: false`, is a config error.
+- **Per-location access control**: `allow`/`deny` (CIDRs or `all`),
+  `basic_auth` (`realm` + `users_file`), `max_body_bytes` (413 above the cap;
+  `0` rejects any declared body), `add_header` (overwrites backend values,
+  framing headers rejected). It applies to `return` and `root` locations too.
+  Validation order is allow/deny, then basic auth, then the body cap.
+- **Per-location `limit_req`**: a token bucket with `rps`/`burst`, keyed by `ip`
+  (default), `domain` or `location`, rejecting with `status` 429 (default) or
+  503 and `Retry-After: 1`.
+- **Static files**: `root` (must be absolute), `index` (default
+  `["index.html"]`), `spa` (serve the index for an unmatched path), `autoindex`
+  (HTML listing); the last three are valid only beside a `root`.
+- **Per-domain `error_page`**: status → absolute file, for locally produced
+  404s and upstream `500`/`502`/`503`/`504`; a backend's own 4xx is never
+  replaced. The `default` catch-all's table parses but is not applied today —
+  set it on a `domains` entry.
+- **Per-domain `tls`**: `min_version` (`"1.2"` default, or `"1.3"`), `alpn`
+  (only `h2` and `http/1.1`, in preference order), `client_auth`
+  (`none`/`request`/`require`) and `client_ca` (required exactly when
+  `client_auth` is not `none`). The `default` catch-all and the reserved
+  `service` domain have no `tls` block and always use the process default.
+- **`trusted_proxies`** (top level): CIDRs whose `X-Forwarded-For` chain is
+  believed. The chain is walked right-to-left to the first address outside the
+  list, and *that* address is what `allow`/`deny` match. Without it the TCP peer
+  (or the PROXY-protocol source) is the client and a client-supplied
+  `X-Forwarded-For` is ignored.
+- **`limits`** (top level): `max_connections` (in-flight requests,
+  process-wide), `connections_per_ip`, and `rate` (one bucket per client IP)
+  applied before routing, so an unknown host and a direct answer are limited
+  too. An over-limit request is rejected with 503 immediately, never queued.
+- **`default`** is the opt-in catch-all: its certificate terminates unmatched
+  (or absent) SNI and its locations serve those requests. Omit it and unknown
+  SNI keeps failing closed at the handshake.
+- **`service`** reserves a domain the proxy answers itself, with no backend:
+  `/metrics` (Prometheus text), `/health` (`200 ok`), `/status` (JSON) and a
+  hello page at `/`; anything else there is 404 and a non-GET on a configured
+  path is 405. `metrics: false` turns off `/metrics` and `/status` but leaves
+  `/health`; `metrics_path`/`health_path` may move, but not to `/` or
+  `/status`. `reserve_default: true` also serves the no-domain route from the
+  same handlers. `name` needs a certificate like any host and must not also
+  appear under `domains`.
+- **No `backend`, `routes` or `path_prefix`.** A domain with no `locations` is
+  valid and answers `404` for every path, like nginx with no `location` block.
 
 ## Build / test / run
 
