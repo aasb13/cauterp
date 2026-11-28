@@ -3,6 +3,8 @@
 | Script | What it does |
 | --- | --- |
 | `install-systemd.sh` | Builds and installs cauterp as a systemd service, with a preflight and an uninstall mode. Run as root from anywhere in the checkout. |
+| `install-docker.sh` | Brings the compose setup up or down, validating the config and certificates inside the image first. |
+| `gen-certs.sh` | Writes self-signed certificates in the layout cauterp loads, for local and staging runs. |
 | `smoke-test.sh` | End-to-end check against a real listener: real TLS, real backends, real routing. |
 
 ## install-systemd.sh
@@ -12,27 +14,40 @@ sudo ./scripts/install-systemd.sh             # build, install, do not start
 sudo ./scripts/install-systemd.sh --start     # ... and enable + start (or restart)
 sudo ./scripts/install-systemd.sh --uninstall # stop, disable, remove unit + binary
 sudo ./scripts/install-systemd.sh --no-build  # install an already-built binary
+./scripts/install-systemd.sh --dry-run        # print the plan, change nothing
 ```
 
 Idempotent. It never overwrites an existing `config.yaml`, the certs directory
-or a drop-in the operator wrote, and re-running it while the service is up is
-safe: the binary is installed under a temporary name and renamed into place, so
-the copy cannot fail with `ETXTBSY` and cannot leave a half-written binary at
-`/usr/local/bin/cauterp`. The running process keeps the old binary until the
-service is restarted.
+or a drop-in the operator wrote.
 
 It builds from the checkout the script lives in, as the invoking user (never as
 root: root usually has no `cargo` on `PATH`, and a root-owned `target/` breaks
 the next local build), with `--locked` so the installed binary matches the
-committed dependency set. `--no-build` skips that step.
+committed dependency set. Before `cargo` starts it checks for `cargo` and the C
+toolchain aws-lc's vendored build needs (`cc`, `cmake`, `perl`, `pkg-config`) and
+names the missing ones with their Debian/Ubuntu packages, instead of failing
+minutes into the C build. `--no-build` skips all of that.
 
-Before reporting success it runs two checks, because a bad install otherwise
-shows up as a restart loop: `--dump-config` on the installed config (parse,
-validation and normalisation, no certificates needed), and — when the certs
-directory has content — the full `--validate` as the `cauterp` user. Running
-that as the service user is the point: root can read everything, so only the
-service user's view catches the common deployment mistake of a certificate or
-key the daemon cannot open. `--no-validate` skips both.
+The order is the point. The candidate binary is staged beside the installed one
+(under a temporary name, so the copy cannot fail with `ETXTBSY` and a
+half-written file never sits at `/usr/local/bin/cauterp`) and validated there:
+`--dump-config` against the installed config (parse, validation and
+normalisation, no certificates needed), and — when the certs directory has
+domain directories — the full `--validate` as the `cauterp` user, because root
+can read everything and only the service user's view catches the common
+deployment mistake of a certificate or key the daemon cannot open. Only after
+both pass is the candidate renamed over the installed binary, atomic, with a
+copy of the previous binary kept until the run is done. A config or certificate
+that fails validation therefore leaves the installed binary and unit exactly as
+they were. `--no-validate` skips the preflight.
+
+With `--start`, the service has 15s to become active. If it does not, the
+previous binary is renamed back, the service restarted, the unit's last journal
+lines printed and the script exits non-zero.
+
+`--dry-run` prints every action with its resolved paths — user, directories,
+config seed, staged and renamed binary, drop-in, unit, validation, enable and
+start — and changes nothing, so it needs no root and is safe to run anywhere.
 
 Non-default paths (`CAUTERP_BIN_DST`, `CAUTERP_CONFIG_DIR`, `CAUTERP_CERTS_DIR`,
 `CAUTERP_LOG_DIR`) are recorded in
@@ -40,6 +55,49 @@ Non-default paths (`CAUTERP_BIN_DST`, `CAUTERP_CONFIG_DIR`, `CAUTERP_CERTS_DIR`,
 also resets `ReadWritePaths` for a log directory outside `/var/log/cauterp`
 (the unit runs under `ProtectSystem=strict`). The shipped `cauterp.service` is
 never edited, and `--uninstall` removes only that drop-in.
+
+## install-docker.sh
+
+```sh
+./scripts/install-docker.sh                  # build, validate, start
+./scripts/install-docker.sh --no-build --logs
+./scripts/install-docker.sh --force-recreate
+./scripts/install-docker.sh --down           # stop and remove
+```
+
+Idempotent. It preflights `docker` and the compose plugin, then requires
+`./config.yaml` and a non-empty `./certs`: `docker-compose.yml` bind-mounts both
+read-only, and a missing certs directory is the most common first-run failure.
+
+It builds the image (unless `--no-build`, which needs the image to exist
+already), runs the daemon's own `--validate` inside that image with the same two
+read-only mounts, and only then starts the container with `docker compose up -d`
+(`--force-recreate` passes the flag through). A container that is not running
+within 15s, or that exits right after starting, fails the script with its last
+40 log lines. `--down` stops and removes the container and its network.
+`--logs` follows the log once the container is up. `config.yaml` and `certs/`
+are never written: the mounts are read-only and the script only reads them.
+
+## gen-certs.sh
+
+```sh
+./scripts/gen-certs.sh app.local                  # certs/app.local/{fullchain,privkey}.pem
+./scripts/gen-certs.sh app.local 127.0.0.1 ::1
+./scripts/gen-certs.sh app.local --dir /srv/certs --days 30 --force
+```
+
+One self-signed RSA-2048/SHA-256 certificate per host, valid for `--days`
+(default 2), in the layout cauterp loads: `<dir>/<host>/fullchain.pem` and
+`<dir>/<host>/privkey.pem` under `--dir` (default `./certs`). The host goes into
+the subjectAltName as `IP:` for an address literal and `DNS:` otherwise, so an
+IPv4 or IPv6 address works too. Keys are `0600`, certificate directories `0755`,
+so a service user can read the pair.
+
+Nothing is overwritten without `--force`: a host that already has a complete
+pair is skipped (the script stays idempotent), and a half-written pair is an
+error rather than a silently mismatched certificate and key. At the end it
+prints the absolute `cert_path`/`key_path` snippet for `config.yaml`, and the
+`CAUTERP_CERTS_DIR` that needs no snippet.
 
 ## smoke-test.sh
 
