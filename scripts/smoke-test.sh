@@ -65,6 +65,7 @@ printf 'backend-two' >"$WORK/backend2/two"
 printf 'static-ok' >"$WORK/site/hello.txt"
 printf '<html>index</html>' >"$WORK/site/index.html"
 printf 'app-404-page' >"$WORK/site/404.html"
+printf 'headers-ok' >"$WORK/backend1/headers"
 printf 'alice:{plain}s3cret\n' >"$WORK/users"
 # Every location needs an action, so the deny/limit locations answer 200 and
 # the directive under test decides whether a request gets that far.
@@ -79,6 +80,7 @@ domains:
     locations:
       - { path: /, proxy_pass: "http://127.0.0.1:$PORT1" }
       - { path: /gone, return: 404 }
+      - { path: /headers, proxy_pass: "http://127.0.0.1:$PORT1", add_header: { X-Frame-Options: DENY } }
       - { path: /two, proxy_pass: "http://127.0.0.1:$PORT2" }
       - { path: /forbidden, return: 403 }
       - { path: /direct, return: { status: 200, body: "direct-body\n", content_type: text/plain } }
@@ -294,5 +296,11 @@ assert_body "a good reload after a refused one keeps the proxied route" "backend
 assert_body "error_page body for a local 404" "app-404-page" "$A/gone"
 assert_header "error_page content type comes from the .html extension" \
   "$A/gone" "content-type: text/html"
+
+# add_header is set on every response the location produces, the proxied ones
+# included; the denial case is asserted with max_body_bytes below. The backend
+# is never trusted to supply a policy header of its own.
+assert_body "add_header leaves the proxied body alone" "headers-ok" "$A/headers"
+assert_header "add_header on a proxied response" "$A/headers" "x-frame-options: DENY"
 
 printf 'smoke test passed\n'
