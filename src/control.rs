@@ -31,7 +31,7 @@ use std::path::Path;
 
 use rama::error::BoxError;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::net::{UnixListener, UnixStream};
+use tokio::net::UnixListener;
 
 /// Bind the control socket at `path`.
 ///
