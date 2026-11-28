@@ -14,7 +14,7 @@ license = "MIT OR Apache-2.0"
 # shutdown. `haproxy` enables PROXY-protocol parsing. The upgrade tunnel matches
 # handshakes itself (`HttpUpgradeMatcher` in proxy.rs) and bridges the two
 # streams as raw bytes, so rama-ws (the `ws` feature) is not needed.
-rama = { version = "0.3", features = ["rustls", "aws-lc", "http-full", "haproxy"] }
+rama = { version = "0.4", features = ["rustls", "aws-lc", "http-full", "haproxy"] }
 
 # Async runtime. rama is built on tokio; we need the multi-thread runtime plus
 # signal handling for graceful shutdown on SIGTERM/SIGINT. `sync` provides the
