@@ -124,6 +124,23 @@ behaviour working, and the failure is logged with its fingerprint.
   access line.
 - **Counters reset** on restart and, for rate limits, on every reload.
 
+## Documentation
+
+[docs/](docs/README.md) is the detail behind this page: one page per area,
+written against the code, each stating the rules, defaults and error text of
+that area. Start at the index if you are not sure which one you want.
+
+- [docs/architecture.md](docs/architecture.md) — the listener stack, the module
+  map, and the request path end to end.
+- [docs/routing.md](docs/routing.md) — SNI versus authority, destination
+  precedence, location matching, forwarding and the `444`.
+- [docs/operations.md](docs/operations.md) — flags and environment, signals,
+  the control socket, log files and a troubleshooting table.
+- [docs/deployment.md](docs/deployment.md) — the systemd installer and its unit,
+  Docker and compose, certificates, upgrades and the verification gates.
+- [docs/fingerprints.md](docs/fingerprints.md) — what JA3, JA4, PeetPrint and
+  the Akamai h2 fingerprint are made of and what they are worth.
+
 ## Configuration
 
 The config is YAML with an nginx-shaped `locations` schema. `config.yaml` in
