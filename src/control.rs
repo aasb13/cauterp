@@ -4,8 +4,7 @@
 //! commands on it. This is the foundation for a future admin API (status,
 //! stats, reload-trigger, graceful drain, etc.) that is reachable only by a
 //! local process with filesystem access to the socket path — never over the
-//! network, never over TLS. Every command here is read-only: none of them
-//! mutates daemon state, so a probe cannot turn into an outage.
+//! network, never over TLS.
 //!
 //! Wire format:
 //!   - One command per connection.
@@ -24,8 +23,20 @@
 //!   - `ping` -> `OK pong`
 //!   - `version` -> `OK cauterp <version>`, the version this binary was built
 //!     from (`CARGO_PKG_VERSION`)
-//!   - `help` -> `OK commands: ping, help, version`
+//!   - `ports` -> `OK https=0.0.0.0:443 listening http=0.0.0.0:80 listening`,
+//!     one `label=address state` per listener, `listening` or `released`
+//!   - `listen close [all|https|http|PORT]` -> release the listening socket(s)
+//!     so another process can bind the port; connections already accepted keep
+//!     being served. The selector defaults to `all` and accepts a label or the
+//!     configured port number.
+//!   - `listen open [all|https|http|PORT]` -> bind the same address(es) again
+//!     and resume accepting
+//!   - `help` -> the command list
 //!   - anything else -> `ERR unknown command`
+//!
+//! `listen` is the one command family that changes daemon state, and it is
+//! reversible on the same socket: the port is handed over only while the
+//! operator asks for it, and `listen open` restores it without a restart.
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -33,6 +44,8 @@ use std::path::Path;
 use rama::error::BoxError;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
+
+use crate::ports;
 
 /// Bind the control socket at `path`.
 ///
@@ -73,10 +86,22 @@ pub(super) fn bind(path: &Path) -> Result<UnixListener, BoxError> {
     Ok(listener)
 }
 
+/// The daemon state a control command may reach.
+#[derive(Clone)]
+pub(super) struct Handle {
+    ports: Vec<ports::Port>,
+}
+
+impl Handle {
+    pub(super) fn new(ports: Vec<ports::Port>) -> Self {
+        Self { ports }
+    }
+}
+
 /// Run the accept loop. Each accepted connection is handled on the same task
 /// (commands are short and infrequent; a per-connection spawn is not warranted
 /// yet). Returns only on a fatal accept error.
-pub(super) async fn serve(listener: UnixListener) -> Result<(), BoxError> {
+pub(super) async fn serve(listener: UnixListener, handle: Handle) -> Result<(), BoxError> {
     loop {
         let (stream, peer) = match listener.accept().await {
             Ok(v) => v,
@@ -92,7 +117,7 @@ pub(super) async fn serve(listener: UnixListener) -> Result<(), BoxError> {
             Some(path) => tracing::debug!(peer = %path.display(), "control connection"),
             None => tracing::debug!(peer = ?peer, "control connection (unnamed)"),
         }
-        if let Err(e) = handle_conn(stream).await {
+        if let Err(e) = handle_conn(stream, &handle).await {
             tracing::warn!(error = %e, "control connection error");
         }
     }
@@ -104,7 +129,10 @@ pub(super) async fn serve(listener: UnixListener) -> Result<(), BoxError> {
 /// Generic over the stream so the request/reply framing can be tested against
 /// a `tokio::io::duplex` pair instead of a real socket; `Send` keeps the future
 /// spawnable, which is how a test drives the server half.
-async fn handle_conn<S: AsyncRead + AsyncWrite + Unpin + Send>(stream: S) -> Result<(), BoxError> {
+async fn handle_conn<S: AsyncRead + AsyncWrite + Unpin + Send>(
+    stream: S,
+    handle: &Handle,
+) -> Result<(), BoxError> {
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
     let n = reader.read_line(&mut line).await?;
@@ -114,7 +142,7 @@ async fn handle_conn<S: AsyncRead + AsyncWrite + Unpin + Send>(stream: S) -> Res
         return Ok(());
     }
     let cmd = line.trim();
-    let reply = dispatch(cmd);
+    let reply = dispatch(cmd, handle).await;
     let mut stream = reader.into_inner();
     stream.write_all(reply.as_bytes()).await?;
     stream.write_all(b"\n").await?;
@@ -122,44 +150,131 @@ async fn handle_conn<S: AsyncRead + AsyncWrite + Unpin + Send>(stream: S) -> Res
     Ok(())
 }
 
-/// Dispatch a command to its reply. This is the seam future work extends.
+/// Dispatch a command to its reply.
 ///
-/// Replies are static strings because the vocabulary is closed and fixed: a
-/// reply can never echo client-supplied text back, so there is nothing for a
-/// local client to inject into another client's session on this socket.
-fn dispatch(cmd: &str) -> &'static str {
-    match cmd {
-        "" => "OK",
-        "ping" => "OK pong",
-        "version" => concat!("OK cauterp ", env!("CARGO_PKG_VERSION")),
-        "help" => "OK commands: ping, help, version",
+/// The vocabulary is closed and fixed: no reply echoes client-supplied text
+/// back, so there is nothing for a local client to inject into another client's
+/// session on this socket.
+async fn dispatch(cmd: &str, handle: &Handle) -> String {
+    let mut words = cmd.split_whitespace();
+    match words.next().unwrap_or_default() {
+        "" => "OK".to_string(),
+        "ping" => "OK pong".to_string(),
+        "version" => concat!("OK cauterp ", env!("CARGO_PKG_VERSION")).to_string(),
+        "help" => HELP.to_string(),
+        "ports" => list_ports(handle).await,
+        "listen" => match words.next() {
+            Some("close") => set_listeners(handle, words.next(), Listen::Close).await,
+            Some("open") => set_listeners(handle, words.next(), Listen::Open).await,
+            _ => "ERR usage: listen close|open [all|https|http|PORT]".to_string(),
+        },
         _ => {
             // Log what arrived so an operator poking the socket can see the
             // rejected command in the daemon log.
             tracing::debug!(command = cmd, "control command (unknown)");
-            "ERR unknown command"
+            "ERR unknown command".to_string()
         }
     }
+}
+
+const HELP: &str =
+    "OK commands: ping, help, version, ports, listen close|open [all|https|http|PORT]";
+
+async fn list_ports(handle: &Handle) -> String {
+    let mut rows = Vec::with_capacity(handle.ports.len());
+    for port in &handle.ports {
+        let state = match port.state().await {
+            Ok(state) => state.as_str(),
+            Err(_) => "unknown",
+        };
+        rows.push(format!("{}={} {}", port.name(), port.addr(), state));
+    }
+    if rows.is_empty() {
+        return "OK no listeners".to_string();
+    }
+    format!("OK {}", rows.join(" "))
+}
+
+#[derive(Clone, Copy)]
+enum Listen {
+    Close,
+    Open,
+}
+
+async fn set_listeners(handle: &Handle, selector: Option<&str>, action: Listen) -> String {
+    let selected: Vec<&ports::Port> = match selector {
+        None => handle.ports.iter().collect(),
+        Some(selector) if selector.eq_ignore_ascii_case("all") => handle.ports.iter().collect(),
+        Some(selector) => handle
+            .ports
+            .iter()
+            .filter(|port| port.matches(selector))
+            .collect(),
+    };
+    if selected.is_empty() {
+        return format!("ERR unknown port {}", selector.unwrap_or_default());
+    }
+    let mut done = Vec::with_capacity(selected.len());
+    for port in selected {
+        let result = match action {
+            Listen::Close => port.close().await,
+            Listen::Open => port.open().await,
+        };
+        match result {
+            Ok(state) => done.push(format!("{} {}", port.name(), state.as_str())),
+            Err(error) => return format!("ERR {}: {error}", port.name()),
+        }
+    }
+    format!("OK {}", done.join(" "))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rama::graceful::{Shutdown, ShutdownGuard};
+    use rama::rt::Executor;
+    use rama::tcp::server::TcpListener;
+    use std::net::SocketAddr;
     use tokio::io::{AsyncReadExt, duplex};
+    use tokio::net::TcpStream as TokioTcpStream;
 
-    #[test]
-    fn empty_command_is_the_liveness_probe() {
-        assert_eq!(dispatch(""), "OK");
+    fn empty_handle() -> Handle {
+        Handle::new(vec![])
     }
 
-    #[test]
-    fn ping_answers_pong() {
-        assert_eq!(dispatch("ping"), "OK pong");
+    fn loopback_addr() -> SocketAddr {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap()
     }
 
-    #[test]
-    fn version_reports_the_build_version() {
-        let reply = dispatch("version");
+    /// A listener whose supervisor runs for as long as the returned `Shutdown`
+    /// is alive.
+    fn supervised(name: &'static str, addr: SocketAddr) -> (ports::Port, Shutdown) {
+        let (port, supervisor) = ports::register(name, addr);
+        let shutdown = Shutdown::default();
+        shutdown.spawn_task_fn(async move |guard: ShutdownGuard| {
+            let exec = Executor::graceful(guard.clone());
+            let listener = TcpListener::bind_address(&addr, exec.clone())
+                .await
+                .unwrap();
+            supervisor.serve(listener, exec, guard, ()).await;
+        });
+        (port, shutdown)
+    }
+
+    #[tokio::test]
+    async fn empty_command_is_the_liveness_probe() {
+        assert_eq!(dispatch("", &empty_handle()).await, "OK");
+    }
+
+    #[tokio::test]
+    async fn ping_answers_pong() {
+        assert_eq!(dispatch("ping", &empty_handle()).await, "OK pong");
+    }
+
+    #[tokio::test]
+    async fn version_reports_the_build_version() {
+        let reply = dispatch("version", &empty_handle()).await;
         assert!(
             reply.starts_with("OK cauterp "),
             "unexpected reply: {reply}"
@@ -170,24 +285,114 @@ mod tests {
         );
     }
 
-    #[test]
-    fn help_lists_every_command() {
-        let reply = dispatch("help");
-        for cmd in ["ping", "help", "version"] {
+    #[tokio::test]
+    async fn help_lists_every_command() {
+        let reply = dispatch("help", &empty_handle()).await;
+        for cmd in ["ping", "help", "version", "ports", "listen"] {
             assert!(reply.contains(cmd), "help omits `{cmd}`: {reply}");
         }
     }
 
-    #[test]
-    fn unknown_command_is_an_error() {
-        assert_eq!(dispatch("reload"), "ERR unknown command");
+    #[tokio::test]
+    async fn unknown_command_is_an_error() {
+        assert_eq!(
+            dispatch("reload", &empty_handle()).await,
+            "ERR unknown command"
+        );
+    }
+
+    #[tokio::test]
+    async fn listen_without_an_action_is_a_usage_error() {
+        assert_eq!(
+            dispatch("listen", &empty_handle()).await,
+            "ERR usage: listen close|open [all|https|http|PORT]"
+        );
+        assert_eq!(
+            dispatch("listen juggle", &empty_handle()).await,
+            "ERR usage: listen close|open [all|https|http|PORT]"
+        );
+    }
+
+    #[tokio::test]
+    async fn listening_on_an_unregistered_port_is_an_error() {
+        let addr = loopback_addr();
+        let (https, _shutdown) = supervised("https", addr);
+        let handle = Handle::new(vec![https]);
+        assert_eq!(
+            dispatch("listen close 80", &handle).await,
+            "ERR unknown port 80"
+        );
+    }
+
+    #[tokio::test]
+    async fn ports_reports_every_listener_and_its_state() {
+        let (https, _a) = supervised("https", loopback_addr());
+        let (http, _b) = supervised("http", loopback_addr());
+        let https_addr = https.addr().to_string();
+        let http_addr = http.addr().to_string();
+        let handle = Handle::new(vec![https, http]);
+
+        let reply = dispatch("ports", &handle).await;
+        assert_eq!(
+            reply,
+            format!("OK https={https_addr} listening http={http_addr} listening")
+        );
+
+        let reply = dispatch("listen close http", &handle).await;
+        assert_eq!(reply, "OK http released");
+        let reply = dispatch("ports", &handle).await;
+        assert_eq!(
+            reply,
+            format!("OK https={https_addr} listening http={http_addr} released")
+        );
+    }
+
+    #[tokio::test]
+    async fn listen_close_frees_the_port_and_listen_open_restores_it() {
+        let addr = loopback_addr();
+        let (https, _shutdown) = supervised("https", addr);
+        let handle = Handle::new(vec![https]);
+
+        let port_selector = addr.port().to_string();
+        assert_eq!(
+            dispatch(&format!("listen close {port_selector}"), &handle).await,
+            "OK https released"
+        );
+        assert!(
+            std::net::TcpListener::bind(addr).is_ok(),
+            "the freed port is still held"
+        );
+
+        assert_eq!(
+            dispatch(&format!("listen open {port_selector}"), &handle).await,
+            "OK https listening"
+        );
+        TokioTcpStream::connect(addr)
+            .await
+            .expect("the restored listener accepts connections");
+    }
+
+    #[tokio::test]
+    async fn listen_close_without_a_selector_acts_on_every_listener() {
+        let (https, _a) = supervised("https", loopback_addr());
+        let (http, _b) = supervised("http", loopback_addr());
+        let handle = Handle::new(vec![https, http]);
+        assert_eq!(
+            dispatch("listen close", &handle).await,
+            "OK https released http released"
+        );
+        assert_eq!(
+            dispatch("listen open all", &handle).await,
+            "OK https listening http listening"
+        );
     }
 
     #[tokio::test]
     async fn framing_trims_crlf_and_terminates_one_line() {
         let (mut client, server) = duplex(64);
         client.write_all(b"ping\r\n").await.unwrap();
-        let handled = tokio::spawn(handle_conn(server));
+        let handle = empty_handle();
+        let handled = tokio::spawn(async move { handle_conn(server, &handle).await });
         let mut reply = Vec::new();
         // The server drops its half after replying, so this ends at EOF.
         client.read_to_end(&mut reply).await.unwrap();
@@ -227,7 +432,7 @@ mod tests {
         // Close the write side without sending anything: the server sees the
         // bare connect/close of a probe that writes nothing.
         client_write.shutdown().await.unwrap();
-        handle_conn(server).await.unwrap();
+        handle_conn(server, &empty_handle()).await.unwrap();
         let mut reply = Vec::new();
         client_read.read_to_end(&mut reply).await.unwrap();
         assert!(reply.is_empty(), "unexpected reply bytes: {reply:?}");

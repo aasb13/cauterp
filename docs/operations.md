@@ -167,24 +167,48 @@ newline.
 | an empty line | `OK` |
 | `ping` | `OK pong` |
 | `version` | `OK cauterp <version>`, the version the binary was built from |
-| `help` | `OK commands: ping, help, version` |
+| `ports` | `OK https=0.0.0.0:443 listening http=0.0.0.0:80 listening` |
+| `listen close [all\|https\|http\|PORT]` | `OK https released` (one `label state` pair per selected listener) |
+| `listen open [all\|https\|http\|PORT]` | `OK https listening` |
+| `help` | `OK commands: ping, help, version, ports, listen close\|open [all\|https\|http\|PORT]` |
 | anything else | `ERR unknown command` |
 
 ```sh
 printf 'ping\n' | socat - UNIX-CONNECT:/run/cauterp/control.sock   # OK pong
 echo | socat - UNIX-CONNECT:/run/cauterp/control.sock             # OK, the liveness probe
-printf 'version\n' | socat - UNIX-CONNECT:/run/cauterp/control.sock
+printf 'ports\n' | socat - UNIX-CONNECT:/run/cauterp/control.sock
+printf 'listen close 80\n' | socat - UNIX-CONNECT:/run/cauterp/control.sock
+printf 'listen open 80\n' | socat - UNIX-CONNECT:/run/cauterp/control.sock
 ```
 
-Every command is read-only and the vocabulary is closed: a reply is a static
-string, so nothing a client sends can be echoed back to another client. The
-socket cannot reload the config, stop the daemon, change any setting or return
-counters — `/metrics` and `/status` on the reserved service domain are the
-observability channel, and a `SIGHUP` is the reload channel. It exists so the
-admin channel is filesystem-gated from the start: nothing on it is reachable
-over the network or over TLS, and no command mutates daemon state. Unknown
-commands are logged at `DEBUG` as `control command (unknown)` with the text
-that arrived.
+### Releasing and retaking a port
+
+`listen close` drops the listening socket, so another process can bind that
+address — a certificate client running a standalone `:80` challenge, a one-off
+service that needs `:443` — while the daemon, its configuration and its
+certificate store keep running. The selector is a listener label (`https`,
+`http`), the configured port number (`443`, `80`), or `all`; omitted, it means
+`all`. `listen open` binds the same address again and resumes accepting.
+
+Closing a port stops new connections only: connections already accepted,
+including an in-flight request or an upgraded tunnel, are served to their end by
+their own tasks. The freed port is genuinely free — the kernel releases it with
+the socket, so an unrelated process binds it without `SO_REUSEPORT` tricks.
+
+`listen open` fails with `ERR https: bind 0.0.0.0:443: Address already in use`
+when something else holds the port; the listener stays released and the daemon
+keeps serving its other ports, so the command can be retried once the port is
+free. `ports` reports the current state of every listener. A released port
+refuses connections at the TCP level (no RST from cauterp: nothing is listening),
+and TLS/HTTP behaviour once it is open again is unchanged.
+
+The vocabulary is otherwise closed: no command reloads the config, stops the
+daemon, changes a setting or returns counters — `/metrics` and `/status` on the
+reserved service domain are the observability channel, a `SIGHUP` is the reload
+channel, and the port commands are the only mutation. Nothing on the socket is
+reachable over the network or over TLS. Unknown commands are logged at `DEBUG`
+as `control command (unknown)` with the text that arrived; every release and
+rebind is logged at `INFO`.
 
 ## Log files
 

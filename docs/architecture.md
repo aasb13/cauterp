@@ -84,10 +84,16 @@ When `--control-socket` is not empty (default `/run/cauterp/control.sock`), a
 Unix-socket accept loop is started in `src/control.rs`. It is a plain
 `tokio::spawn`, and a bind failure is logged at WARN and ignored: terminating
 TLS and forwarding do not depend on the admin channel. One command line per
-connection, one reply line, and a fixed read-only vocabulary from `dispatch` —
-`ping`, `help`, `version`, and `OK` for an empty line. Nothing on it mutates
-daemon state, so it is filesystem-gated from the start: never the network,
-never TLS.
+connection, one reply line, and a fixed vocabulary from `dispatch` — `ping`,
+`help`, `version`, `ports` and `listen close|open`, plus `OK` for an empty line.
+It is filesystem-gated from the start: never the network, never TLS.
+
+`listen` reaches the listeners through `src/ports.rs`. Each listener task owns a
+supervisor that holds the bound socket inside the accept future, so dropping
+that future (a `listen close` command) closes the port without touching the
+daemon; `listen open` binds the same address again and re-enters the accept
+loop. Connections already accepted live in their own tasks and are not
+disturbed.
 
 ## Modules
 
@@ -135,6 +141,9 @@ never TLS.
   hashing a hostname. See [docs/observability.md](observability.md).
 - `src/control.rs` — the Unix-socket listener, `dispatch`, and the one-line
   request/reply framing.
+- `src/ports.rs` — one supervisor per listener: release the bound port on
+  command, bind it again, and report which listeners are `listening` or
+  `released`.
 - `src/fingerprint.rs` — one public function, `log_fingerprint`, emitting JA3,
   JA4 and PeetPrint at INFO for every connection the peeker saw, including ones
   that will fail the handshake.

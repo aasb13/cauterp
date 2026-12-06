@@ -31,6 +31,7 @@ mod files;
 mod fingerprint;
 mod logging;
 mod metrics;
+mod ports;
 mod proxy;
 mod ratelimit;
 mod tls;
@@ -2201,6 +2202,13 @@ async fn main() -> Result<(), BoxError> {
     // spawn closures below.
     let https_addr_log = https_addr;
     let http_addr_log = http_addr;
+
+    // Each listener is registered before its task starts so the control socket
+    // holds a handle to it: the supervisor inside the task owns the bound
+    // socket and can release it to another process, then bind it again, without
+    // restarting the daemon or touching the other listener.
+    let (https_port, https_supervisor) = ports::register("https", https_addr);
+    let (http_port, http_supervisor) = ports::register("http", http_addr);
     // Copy before the HTTPS spawn closure moves it (it's Copy, but the closure
     // is `async move` and would move the whole `cli` if we read `cli.proxy_protocol`
     // inside it; capturing the copy keeps `cli` usable for the HTTP closure if needed).
@@ -2539,7 +2547,7 @@ async fn main() -> Result<(), BoxError> {
 
     // --- :443 TLS-terminating reverse proxy -------------------------------------
     shutdown.spawn_task_fn(async move |guard| {
-        let exec = Executor::graceful(guard);
+        let exec = Executor::graceful(guard.clone());
 
         // Build one shared, pooled backend HTTP client for the whole HTTPS
         // listener. It is cloned per connection (cheaply, sharing the
@@ -2658,8 +2666,12 @@ async fn main() -> Result<(), BoxError> {
         // Bind inside the graceful task; the port was pre-checked above, but a
         // TOCTOU race is still possible. On failure, log and exit — there
         // is nothing to gracefully shut down.
-        match TcpListener::bind_address(&https_addr, exec).await {
-            Ok(listener) => listener.serve(serve_svc).await,
+        match TcpListener::bind_address(&https_addr, exec.clone()).await {
+            Ok(listener) => {
+                https_supervisor
+                    .serve(listener, exec, guard, serve_svc)
+                    .await
+            }
             Err(e) => {
                 tracing::error!(
                     error = %e,
@@ -2674,7 +2686,7 @@ async fn main() -> Result<(), BoxError> {
 
     // --- :80 plain-HTTP redirect to https -------------------------------------
     shutdown.spawn_task_fn(async move |guard| {
-        let exec = Executor::graceful(guard);
+        let exec = Executor::graceful(guard.clone());
         let redirect = service_fn(|req: Request| async move {
             // nginx-compatible http→https redirect: `return 301 https://$host$request_uri`.
             // `$host` is the Host header's hostname WITHOUT its port (so
@@ -2701,9 +2713,8 @@ async fn main() -> Result<(), BoxError> {
         });
         match TcpListener::bind_address(&http_addr, exec.clone()).await {
             Ok(listener) => {
-                listener
-                    .serve(HttpServer::auto(exec).service(redirect))
-                    .await
+                let service = HttpServer::auto(exec.clone()).service(redirect);
+                http_supervisor.serve(listener, exec, guard, service).await
             }
             Err(e) => {
                 tracing::error!(
@@ -2718,18 +2729,20 @@ async fn main() -> Result<(), BoxError> {
     });
 
     // --- control socket (local admin channel) --------------------------------
-    // A Unix domain socket for a future admin API (status, stats, drain, etc.).
-    // Today it accepts connections and replies to a bare ping; the accept loop
-    // and line framing are in place so adding commands is a localized change.
+    // A Unix domain socket for the local admin API. It answers the read-only
+    // vocabulary plus `listen close|open`, which releases a listening port to
+    // another process and takes it back — the reason a certificate client can
+    // borrow :80 without a restart.
     // Plain `tokio::spawn` (not `shutdown.spawn_task_fn`): the accept loop is
     // cheap and is cancelled cleanly when the runtime drops at shutdown. An
     // empty `--control-socket` string disables it.
     let control_socket_path = cli.control_socket.clone();
+    let control_handle = control::Handle::new(vec![https_port, http_port]);
     if !control_socket_path.is_empty() {
         match control::bind(&PathBuf::from(&control_socket_path)) {
             Ok(listener) => {
                 tokio::spawn(async move {
-                    if let Err(e) = control::serve(listener).await {
+                    if let Err(e) = control::serve(listener, control_handle).await {
                         tracing::error!(error = %e, "control socket stopped");
                     }
                 });

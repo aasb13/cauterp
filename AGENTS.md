@@ -241,8 +241,12 @@ src/files.rs        `root` locations: traversal-safe resolution under the root,
 src/metrics.rs      Process-wide atomic counters with bounded label cardinality,
                     the Prometheus exposition at /metrics and the /status JSON.
 src/control.rs      The Unix control socket: one command line per connection,
-                    one reply line, and a fixed read-only vocabulary
-                    (`ping`/`help`/`version`, plus `OK` for an empty line).
+                    one reply line, and a fixed vocabulary
+                    (`ping`/`help`/`version`/`ports`, `listen close|open`,
+                    plus `OK` for an empty line).
+src/ports.rs        One supervisor per listener: releasing the bound socket to
+                    another process and binding the same address again without
+                    stopping the daemon.
 src/fingerprint.rs  JA3/JA4/PeetPrint extraction from ClientHello + logging.
                     Single public function: log_fingerprint.
 src/logging.rs      tracing subscriber init, daily-rotating access.log +
@@ -279,10 +283,19 @@ Port 80 is a plain-HTTP 301 redirect to `https://` (same host, path, query).
 
 The control socket (`--control-socket`, default `/run/cauterp/control.sock`,
 empty disables) is a separate Unix-socket listener: one command line per
-connection, one reply line, and a fixed read-only vocabulary: `ping`, `help`
-and `version`, plus `OK` for an empty line as a liveness probe. Nothing on it
-mutates daemon state yet. It exists so the admin channel is filesystem-gated
-from the start — never network, never TLS.
+connection, one reply line, and a fixed vocabulary: `ping`, `help`, `version`,
+`ports` and `listen close|open`, plus `OK` for an empty line as a liveness
+probe. It exists so the admin channel is filesystem-gated from the start —
+never network, never TLS.
+
+`listen close` releases a listening port (selector: `https`, `http`, a port
+number, or `all`) and `listen open` binds it again, both without a restart. The
+listener task owns the bound socket inside the accept future it polls, so
+dropping that future closes the port while the daemon and its already accepted
+connections keep running; `src/ports.rs` holds the supervisor that makes that
+decision. A failed rebind leaves the port released and answers `ERR` with the
+bind error, and a released port has no socket at all, so an unrelated process
+can bind it.
 
 ### Request path (`ProxyService::serve_inner` → `serve_inner_with`)
 

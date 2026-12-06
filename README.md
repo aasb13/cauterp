@@ -88,9 +88,10 @@ behaviour working, and the failure is logged with its fingerprint.
 - **ACME / Let's Encrypt issuance.** Certificates are provisioned and renewed
   outside cauterp; a renewal hook should send `SIGHUP`.
 - **An admin API or dashboard.** The control socket speaks a one-line
-  request/reply protocol and answers `ping`, `help` and `version`, plus `OK` for
-  an empty command line (the liveness probe). No command changes daemon state
-  yet: no reload trigger, no stats, no drain.
+  request/reply protocol and answers `ping`, `help`, `version` and `ports`,
+  plus `OK` for an empty command line (the liveness probe). `listen close` and
+  `listen open` release a listening port to another process and take it back;
+  nothing else changes daemon state — no reload trigger, no stats, no drain.
 - **Metrics anywhere except the reserved domain**, and no per-path or
   per-client labels — cardinality is bounded by the config.
 - **Health checks beyond a plain HTTP `GET`.** `health_check` probes a path on
@@ -511,7 +512,8 @@ Modules:
 | `src/ratelimit.rs` | Concurrency caps and token buckets (`limits`, `limit_req`). |
 | `src/files.rs` | `root` locations, conditional and range requests, `error_page` files. |
 | `src/metrics.rs` | Metric registry, Prometheus exposition, `/status`. |
-| `src/control.rs` | Unix control socket: one-line request/reply framing, `ping`/`help`/`version`, no mutating command yet. |
+| `src/control.rs` | Unix control socket: one-line request/reply framing, `ping`/`help`/`version`/`ports`, `listen close`/`listen open`. |
+| `src/ports.rs` | Listener supervisors: release a bound port and bind it again without a restart. |
 | `src/fingerprint.rs` | JA3/JA4/PeetPrint extraction and per-connection logging. |
 | `src/logging.rs` | Access/error logs, formats, rotation, gzip archival and retention. |
 
