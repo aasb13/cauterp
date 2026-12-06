@@ -37,13 +37,18 @@
 //! `listen` is the one command family that changes daemon state, and it is
 //! reversible on the same socket: the port is handed over only while the
 //! operator asks for it, and `listen open` restores it without a restart.
+//!
+//! The `cauterp` binary is the client (`run_client`): `cauterp listen close 80`
+//! joins its arguments into one line, sends it to `--control-socket` and prints
+//! the reply, so no shell tooling is needed to drive the daemon.
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+use std::time::Duration;
 
 use rama::error::BoxError;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::net::UnixListener;
+use tokio::net::{UnixListener, UnixStream};
 
 use crate::ports;
 
@@ -121,6 +126,62 @@ pub(super) async fn serve(listener: UnixListener, handle: Handle) -> Result<(), 
             tracing::warn!(error = %e, "control connection error");
         }
     }
+}
+
+/// How long the CLI waits for a reply before giving up on a daemon that is
+/// alive enough to accept the connection but not to answer it.
+const CLIENT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Run one command as a client of a running daemon and print the reply.
+///
+/// Returns the process exit status: 0 for an `OK` reply, 1 for `ERR` or an
+/// unreachable socket, so a script can branch on it without parsing the text.
+pub(super) async fn run_client(socket: &Path, command: &str) -> i32 {
+    match exchange(socket, command).await {
+        Ok(reply) => {
+            println!("{reply}");
+            if reply.starts_with("OK") { 0 } else { 1 }
+        }
+        Err(error) => {
+            eprintln!("cauterp: {error}");
+            1
+        }
+    }
+}
+
+/// Send one command line and read one reply line.
+async fn exchange(socket: &Path, command: &str) -> Result<String, String> {
+    let mut stream = UnixStream::connect(socket).await.map_err(|error| {
+        format!(
+            "connect {}: {error} (is cauterp running?)",
+            socket.display()
+        )
+    })?;
+    stream
+        .write_all(format!("{command}\n").as_bytes())
+        .await
+        .map_err(|error| format!("write {}: {error}", socket.display()))?;
+    stream
+        .flush()
+        .await
+        .map_err(|error| format!("write {}: {error}", socket.display()))?;
+    let mut reader = BufReader::new(stream);
+    let mut reply = String::new();
+    tokio::time::timeout(CLIENT_TIMEOUT, reader.read_line(&mut reply))
+        .await
+        .map_err(|_| {
+            format!(
+                "no reply from {} within {}s",
+                socket.display(),
+                CLIENT_TIMEOUT.as_secs()
+            )
+        })?
+        .map_err(|error| format!("read {}: {error}", socket.display()))?;
+    let reply = reply.trim_end();
+    if reply.is_empty() {
+        return Err(format!("{} closed without a reply", socket.display()));
+    }
+    Ok(reply.to_string())
 }
 
 /// Handle a single control connection: read one command line, dispatch it,
@@ -385,6 +446,72 @@ mod tests {
             dispatch("listen open all", &handle).await,
             "OK https listening http listening"
         );
+    }
+
+    fn socket_path(label: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "cauterp-control-{label}-{}-{}.sock",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
+    }
+
+    #[tokio::test]
+    async fn the_cli_client_sends_one_line_and_reads_the_reply() {
+        let path = socket_path("cli");
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            reader
+                .into_inner()
+                .write_all(b"OK https released\n")
+                .await
+                .unwrap();
+            line
+        });
+        assert_eq!(
+            exchange(&path, "listen close https").await.unwrap(),
+            "OK https released"
+        );
+        assert_eq!(server.await.unwrap(), "listen close https\n");
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_socket_is_reported_with_its_path() {
+        let path = socket_path("missing");
+        let error = exchange(&path, "ports").await.unwrap_err();
+        assert!(
+            error.contains("connect") && error.contains(&path.display().to_string()),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_socket_that_closes_without_a_reply_is_an_error() {
+        let path = socket_path("silent");
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            // Read the command, then close the write side so the client sees a
+            // clean EOF rather than a reset.
+            let mut cmd = [0u8; 64];
+            let _ = stream.read(&mut cmd).await.unwrap();
+            stream.shutdown().await.unwrap();
+        });
+        let error = exchange(&path, "ports").await.unwrap_err();
+        assert!(
+            error.contains("closed without a reply"),
+            "unexpected error: {error}"
+        );
+        server.await.unwrap();
+        std::fs::remove_file(&path).ok();
     }
 
     #[tokio::test]

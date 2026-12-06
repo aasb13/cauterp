@@ -241,9 +241,10 @@ src/files.rs        `root` locations: traversal-safe resolution under the root,
 src/metrics.rs      Process-wide atomic counters with bounded label cardinality,
                     the Prometheus exposition at /metrics and the /status JSON.
 src/control.rs      The Unix control socket: one command line per connection,
-                    one reply line, and a fixed vocabulary
+                    one reply line, a fixed vocabulary
                     (`ping`/`help`/`version`/`ports`, `listen close|open`,
-                    plus `OK` for an empty line).
+                    plus `OK` for an empty line), and its CLI client
+                    (`cauterp <COMMAND>`).
 src/ports.rs        One supervisor per listener: releasing the bound socket to
                     another process and binding the same address again without
                     stopping the daemon.
@@ -285,8 +286,11 @@ The control socket (`--control-socket`, default `/run/cauterp/control.sock`,
 empty disables) is a separate Unix-socket listener: one command line per
 connection, one reply line, and a fixed vocabulary: `ping`, `help`, `version`,
 `ports` and `listen close|open`, plus `OK` for an empty line as a liveness
-probe. It exists so the admin channel is filesystem-gated from the start —
-never network, never TLS.
+probe. The binary is its own client: `cauterp <COMMAND>` joins its arguments
+into one line, sends it to `--control-socket` and prints the reply
+(`control::run_client`), so the CLI needs no config or certificates. It exists
+so the admin channel is filesystem-gated from the start — never network, never
+TLS.
 
 `listen close` releases a listening port (selector: `https`, `http`, a port
 number, or `all`) and `listen open` binds it again, both without a restart. The

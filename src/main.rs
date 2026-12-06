@@ -1612,11 +1612,11 @@ struct Cli {
     http_addr: String,
 
     /// Path to the Unix control socket (the daemon's local admin channel).
-    /// A local process can connect and send a single line command; today only
-    /// a bare newline (ping) is answered (`OK`), everything else is `ERR
-    /// unknown command`. The socket is the foundation for a future admin API
-    /// and is never exposed over the network. Set to the empty string to
-    /// disable the control socket entirely.
+    /// The socket answers one-line commands (`ping`, `help`, `version`,
+    /// `ports`, `listen close|open`) and is never exposed over the network.
+    /// `cauterp <COMMAND>` connects to this path, so a release or a rebind
+    /// works without a config file, a certificate or a log directory. Set to
+    /// the empty string to disable the control socket entirely.
     #[arg(
         long,
         env = "CAUTERP_CONTROL_SOCKET",
@@ -1712,6 +1712,20 @@ struct Cli {
     /// Certificates are not read.
     #[arg(long, conflicts_with = "validate")]
     dump_config: bool,
+
+    /// A control-socket command to run against a running daemon instead of
+    /// starting one. The words are joined into one line, sent to
+    /// `--control-socket`, and the daemon's reply is printed:
+    ///
+    ///   cauterp ports
+    ///   cauterp listen close 80
+    ///   cauterp listen open 80
+    ///   cauterp listen close https
+    ///
+    /// The exit status is 0 for an `OK` reply and 1 for `ERR` or an
+    /// unreachable socket.
+    #[arg(value_name = "COMMAND")]
+    command: Vec<String>,
 }
 
 /// The default config written to disk when `--config` points at a non-existent
@@ -2054,6 +2068,15 @@ where
 async fn main() -> Result<(), BoxError> {
     // Parse CLI args first so --help / --version work before anything else.
     let cli = Cli::parse();
+
+    // A control command makes the binary a client of a running daemon: it needs
+    // no config, no certificate and no writable log directory, so it runs
+    // before any of that is loaded.
+    if !cli.command.is_empty() {
+        let code =
+            control::run_client(Path::new(&cli.control_socket), &cli.command.join(" ")).await;
+        std::process::exit(code);
+    }
 
     // `--dump-config` and `--validate` are read-only inspections of an existing
     // file: they run before logging is initialised, so a log directory the

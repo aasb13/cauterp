@@ -27,12 +27,24 @@ its environment variable, which wins over the built-in default.
 | `--shutdown-grace-secs` | `CAUTERP_SHUTDOWN_GRACE_SECS` | `5` |
 | `--validate` | — | off |
 | `--dump-config` | — | off |
+| `<COMMAND>` | — | none, the daemon starts |
 
 `LOG_FORMAT` is the one variable without the `CAUTERP_` prefix. `RUST_LOG` is
 read by the tracing subscriber rather than by clap: it raises or lowers the
 error-file and stderr layers, and never the access file (see
 [Log files](#log-files)). `--proxy-protocol` accepts `off`, `peek` or
 `enforce`; `--log-format` accepts `text`, `json` or `combined`.
+
+`cauterp <COMMAND>` is the control-socket client: the words are joined into one
+line, sent to `--control-socket`, and the reply is printed with exit status 0
+for `OK` and 1 for `ERR` (or an unreachable socket). It reads no config and no
+certificates, so it works from any account that can reach the socket:
+
+```sh
+cauterp ports
+cauterp listen close 80
+cauterp listen open 80
+```
 
 Two modes inspect instead of serving. `--validate` loads the config and every
 certificate without binding, prints a report (domain and location counts, each
@@ -174,12 +186,15 @@ newline.
 | anything else | `ERR unknown command` |
 
 ```sh
+cauterp ports                                   # the same as the socat line below
+cauterp listen close 80
+cauterp listen open 80
 printf 'ping\n' | socat - UNIX-CONNECT:/run/cauterp/control.sock   # OK pong
 echo | socat - UNIX-CONNECT:/run/cauterp/control.sock             # OK, the liveness probe
-printf 'ports\n' | socat - UNIX-CONNECT:/run/cauterp/control.sock
-printf 'listen close 80\n' | socat - UNIX-CONNECT:/run/cauterp/control.sock
-printf 'listen open 80\n' | socat - UNIX-CONNECT:/run/cauterp/control.sock
 ```
+
+`cauterp <COMMAND>` joins its arguments into one line and speaks the same
+protocol (`--control-socket` selects the path), so no client tooling is needed.
 
 ### Releasing and retaking a port
 

@@ -89,9 +89,10 @@ behaviour working, and the failure is logged with its fingerprint.
   outside cauterp; a renewal hook should send `SIGHUP`.
 - **An admin API or dashboard.** The control socket speaks a one-line
   request/reply protocol and answers `ping`, `help`, `version` and `ports`,
-  plus `OK` for an empty command line (the liveness probe). `listen close` and
-  `listen open` release a listening port to another process and take it back;
-  nothing else changes daemon state — no reload trigger, no stats, no drain.
+  plus `OK` for an empty command line (the liveness probe), and the binary is
+  its own client (`cauterp listen close 80`). `listen close` and `listen open`
+  release a listening port to another process and take it back; nothing else
+  changes daemon state — no reload trigger, no stats, no drain.
 - **Metrics anywhere except the reserved domain**, and no per-path or
   per-client labels — cardinality is bounded by the config.
 - **Health checks beyond a plain HTTP `GET`.** `health_check` probes a path on
@@ -384,7 +385,17 @@ then the default.
 | `--max-request-body-bytes` | `CAUTERP_MAX_REQUEST_BODY_BYTES` | `10485760` |
 | `--body-idle-timeout-secs` | `CAUTERP_BODY_IDLE_TIMEOUT_SECS` | `60` (`0` disables) |
 | `--shutdown-grace-secs` | `CAUTERP_SHUTDOWN_GRACE_SECS` | `5` (keep small) |
+| `--validate` | — | off |
+| `--dump-config` | — | off |
+| `<COMMAND>` | — | none (starts the daemon) |
 | `RUST_LOG` | — | `info` |
+
+`cauterp <COMMAND>` is the control-socket client: the words are joined into one
+line and sent to `--control-socket`, and the reply is printed. `cauterp ports`
+lists every listener with its state, `cauterp listen close 80` frees :80 for
+another process and `cauterp listen open 80` takes it back — with no config
+file, certificate or log directory needed. Exit status is 0 for `OK` and 1 for
+`ERR`.
 
 `--validate` loads the config and every certificate without binding, prints a
 report (config path, domain and location counts, each domain's cert path and

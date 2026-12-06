@@ -88,6 +88,10 @@ connection, one reply line, and a fixed vocabulary from `dispatch` — `ping`,
 `help`, `version`, `ports` and `listen close|open`, plus `OK` for an empty line.
 It is filesystem-gated from the start: never the network, never TLS.
 
+The same file holds the client half (`run_client`): `cauterp <COMMAND>` connects
+to the socket, sends one line and prints the reply, which is how the binary
+doubles as the CLI.
+
 `listen` reaches the listeners through `src/ports.rs`. Each listener task owns a
 supervisor that holds the bound socket inside the accept future, so dropping
 that future (a `listen close` command) closes the port without touching the
